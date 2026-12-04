@@ -1,12 +1,12 @@
 ﻿{
     "accessPath":  "C:\\DadosVBA\\BDMETALOSA.accdb",
-    "geradoEm":  "2026-12-04T16:23:56",
+    "geradoEm":  "2026-12-04T16:27:05",
     "producao":  {
-                     "total":  4083,
+                     "total":  4094,
                      "arquivo":  "data-import\\import_producao.csv",
                      "minData":  "2023-04-23",
                      "maxData":  "2026-12-03",
-                     "totalPecas":  1884549
+                     "totalPecas":  1885106
                  },
     "paradas":  {
                     "total":  19304,
