@@ -2685,6 +2685,7 @@
 "2026-12-09","Perfil ""U"" Marafon","15:05","15:37","TU001","Produção","TU",""
 "2026-12-09","Perfil ""U"" Marafon","15:37","15:40","TU002","Carregamento de bobina/matéria prima","IND",""
 "2026-12-09","Perfil ""U"" Marafon","15:40","16:48","IN024","Aguardando equipamento compartilhado","IND",""
+"2026-12-09","Corte","07:00","16:48","RE008","Regulagem-Problema Equipamento","RET",""
 "2026-03-12","Prensa Debrum 03","10:30","11:30","TU001","Produção","TU",""
 "2026-03-12","Prensa Debrum 03","11:30","12:30","PP006","Refeição (Almoço, Jantar e Lanche)","PP",""
 "2026-03-12","Prensa Debrum 03","12:30","12:40","TU001","Produção","TU",""
