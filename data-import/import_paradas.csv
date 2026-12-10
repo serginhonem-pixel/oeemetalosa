@@ -2719,6 +2719,8 @@
 "2026-12-09","Prensa Estampa 09","06:45","07:00","PP006","Refeição (Almoço, Jantar e Lanche)","PP",""
 "2026-12-09","Prensa Estampa 09","07:00","10:30","TU001","Produção","TU",""
 "2026-12-09","Prensa Estampa 09","10:30","11:30","PP006","Refeição (Almoço, Jantar e Lanche)","PP",""
+"2026-12-09","Rodadeira 02","07:00","07:25","IN014","Falta de matéria prima","IND",""
+"2026-12-09","Rodadeira 02","07:25","10:30","TU001","Produção","TU",""
 "2026-03-12","Prensa Debrum 03","10:30","11:30","TU001","Produção","TU",""
 "2026-03-12","Prensa Debrum 03","11:30","12:30","PP006","Refeição (Almoço, Jantar e Lanche)","PP",""
 "2026-03-12","Prensa Debrum 03","12:30","12:40","TU001","Produção","TU",""
