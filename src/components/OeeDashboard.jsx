@@ -280,6 +280,1039 @@ const StatCard = ({ icon: Icon, label, value, helper }) => (
 );
 
 // ---------- DASHBOARD ----------
+// Cálculo completo dos indicadores da tela (mesma conta para a tela e para a apresentação).
+// Recebe filtros explícitos para poder ser rodado por máquina.
+const computeOeeMetrics = ({
+  rangeStart,
+  rangeEnd,
+  dataInicioInd,
+  dataFimInd,
+  historicoProducaoReal,
+  historicoParadas,
+  capacidadeDiaria,
+  turnoHoras,
+  velocidadeMpm,
+  maquinaId,
+  maquinasDisponiveis,
+}) => {
+  let startISO = normalizeISODateInput(
+    rangeStart || dataInicioInd || todayISO()
+  );
+  let endISO = normalizeISODateInput(rangeEnd || dataFimInd || todayISO());
+
+  if (ISO_DATE_RE.test(startISO) && ISO_DATE_RE.test(endISO) && startISO > endISO) {
+    const tmp = startISO;
+    startISO = endISO;
+    endISO = tmp;
+  }
+
+  const startDate = parseISODate(startISO);
+  const endDate = parseISODate(endISO);
+  if (!startDate || !endDate) {
+    return {
+      diasNoPeriodo: 0,
+      oeeGlobal: 0,
+      disponibilidade: 0,
+      performance: 0,
+      qualidade: 0,
+      tempoTotalTurnoMin: 0,
+      tempoParadoMin: 0,
+      tempoRodandoMin: 0,
+      producaoTotalPcs: 0,
+      producaoTotalKg: 0,
+      producaoTotalRefugoRetrabalho: 0,
+      dailyProductionData: [],
+      paretoParadasData: [],
+      previousSnapshot: null,
+      principalParada: null,
+      coberturaParetoTop2: 0,
+      ganhoPotencialKg: 0,
+      janelaCriticaData: [],
+      janelaCriticaPrincipal: { slot: "--", duracao: 0, ocorrencias: 0 },
+    };
+  }
+
+  const maquinaSelecionadaObj = maquinaId
+    ? maquinasDisponiveis.find(
+        (m) =>
+          m.id === maquinaId ||
+          m.maquinaId === maquinaId ||
+          m.id === maquinaId ||
+          m.nomeExibicao === maquinaId
+      )
+    : null;
+  const nomeSelecionado = maquinaSelecionadaObj?.nomeExibicao || "";
+  // Máquinas retiradas de uso (ex.: Conformadora de Telhas) não devem
+  // entrar em nenhum total do OEE, mesmo com "Todas as Máquinas" selecionado.
+  const maquinasInativasKeysOee = new Set(
+    CATALOGO_MAQUINAS.filter((m) => !m.ativo).map((m) =>
+      normalizeMachineToken(String(m.maquinaId || m.nomeExibicao || ""))
+    )
+  );
+  const turnoMin = (Number(turnoHoras) || 0) * 60;
+  const capacidadeKgDia = Number(capacidadeDiaria) || 0;
+  const capacidadeKgMin = turnoMin > 0 ? capacidadeKgDia / turnoMin : 0;
+  const produtoByCode = new Map(
+    (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
+      normalizeProductCode(p?.cod),
+      p,
+    ])
+  );
+  const produtoByDesc = new Map(
+    (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
+      normalizeTextToken(p?.desc),
+      p,
+    ])
+  );
+  const getProdutoInfo = (cod) => produtoByCode.get(normalizeProductCode(cod));
+  const getProdutoFromItem = (item) => {
+    const codeCandidates = [
+      item?.cod,
+      item?.codigo,
+      item?.CODIGO,
+      item?.codProduto,
+      item?.produtoCodigo,
+    ];
+    for (const code of codeCandidates) {
+      const foundByCode = getProdutoInfo(code);
+      if (foundByCode) return foundByCode;
+    }
+    const descCandidates = [item?.desc, item?.descricao, item?.DESCRICAO];
+    for (const desc of descCandidates) {
+      const foundByDesc = produtoByDesc.get(normalizeTextToken(desc));
+      if (foundByDesc) return foundByDesc;
+    }
+    return null;
+  };
+  const calcPerformancePercent = (metros, kg, tempoMin) => {
+    const idealMetros = tempoMin * velocidadeMpm;
+    if (idealMetros > 0 && metros > 0) {
+      return (metros / idealMetros) * 100;
+    }
+    const idealKg = tempoMin * capacidadeKgMin;
+    if (idealKg > 0 && kg > 0) {
+      return (kg / idealKg) * 100;
+    }
+    return 0;
+  };
+
+  // --- FUNÃ‡ÃƒO DE FILTRO CENTRALIZADA (CORRIGIDA) ---
+  const filterData = (
+    item,
+    rangeStartFilter = startISO,
+    rangeEndFilter = endISO,
+    options = {}
+  ) => {
+      const { ignoreOriginExclusion = false } = options;
+      // 1. Filtro de Data
+      const itemISO = getItemDateISO(item);
+      if (!itemISO) return false;
+      const dataOk =
+        ISO_DATE_RE.test(itemISO) && itemISO >= rangeStartFilter && itemISO <= rangeEndFilter;
+      
+      // 2. Filtro de MÃ¡quina (aceita id ou nome)
+      const machineCandidates = [
+        item.maquinaId,
+        item.maquinaid,
+        item.maquina,
+        item.maquinaNome,
+        item.maquinaExibicao,
+        item.nomeMaquina,
+        item.equipamento,
+        item.eqp,
+      ];
+      const machineTokens = machineCandidates
+        .map((value) => normalizeMachineToken(value))
+        .filter(Boolean);
+      const tokenSelecionado = normalizeMachineToken(maquinaId);
+      const tokenNomeSelecionado = normalizeMachineToken(nomeSelecionado);
+      const selectedTokens = [tokenSelecionado, tokenNomeSelecionado].filter(Boolean);
+
+      const maquinaAtivaOk = !machineTokens.some((tk) => maquinasInativasKeysOee.has(tk));
+
+      const maquinaOk =
+        maquinaAtivaOk &&
+        (!maquinaId ||
+          selectedTokens.some((tkSel) => machineTokens.some((tkReg) => tkReg === tkSel)));
+
+      const isProducao =
+        "cod" in item || "qtd" in item || "pesoTotal" in item || "pesoPorPeca" in item;
+      const origem = String(item.origem || "").toUpperCase();
+      const origemOk =
+        ignoreOriginExclusion ||
+        !isProducao ||
+        ORIGENS_PERMITIDAS_OEE.has(origem);
+
+      return dataOk && maquinaOk && origemOk;
+  };
+
+  const prodFiltradaPrincipal = Array.isArray(historicoProducaoReal)
+    ? historicoProducaoReal.filter(filterData)
+    : [];
+  const prodFiltradaComOrigens = Array.isArray(historicoProducaoReal)
+    ? historicoProducaoReal.filter((item) =>
+        filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
+      )
+    : [];
+  const prodFiltrada =
+    prodFiltradaPrincipal.length > 0 ? prodFiltradaPrincipal : prodFiltradaComOrigens;
+
+  const prodDiasSet = new Set(
+    prodFiltrada
+      .map((item) => getItemDateISO(item))
+      .filter((iso) => ISO_DATE_RE.test(iso))
+  );
+
+  const diasContados = new Set();
+  if (endDate >= startDate) {
+    for (
+      let dt = new Date(startDate);
+      dt <= endDate;
+      dt = new Date(dt.getTime() + MS_PER_DAY)
+    ) {
+      const iso = dt.toISOString().split("T")[0];
+      const day = dt.getDay();
+      const isWeekend = day === 0 || day === 6;
+      if (!isWeekend || prodDiasSet.has(iso)) {
+        diasContados.add(iso);
+      }
+    }
+  }
+
+  const paradasFiltradas = Array.isArray(historicoParadas)
+    ? historicoParadas.filter(filterData)
+    : [];
+
+  // --- CÃLCULO DE PARADAS ---
+  // Filtra apenas perdas reais (exclui TU001 que é produção)
+  const isPerdaReal = (p) => {
+    const codMotivo = String(p.codMotivo || p.motivoCodigo || "")
+      .trim()
+      .toUpperCase();
+    return codMotivo !== "TU001";
+  };
+  const perdasDeDisponibilidade = paradasFiltradas.filter(isPerdaReal);
+
+  const getDuracaoMin = (p) => {
+    const parseMinutes = (value) => {
+      if (value == null) return 0;
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+      const raw = String(value).trim().replace(",", ".");
+      const num = Number(raw);
+      if (Number.isFinite(num)) return num;
+      const match = raw.match(/-?\d+(\.\d+)?/);
+      return match ? Number(match[0]) : 0;
+    };
+
+    const direto = parseMinutes(p.duracao) || parseMinutes(p.duracaoMinutos);
+    if (direto) return direto;
+
+    const paraMin = (hhmm) => {
+      if (!hhmm || typeof hhmm !== "string" || !hhmm.includes(":")) return 0;
+      const [h, m] = hhmm.split(":").map((v) => Number(v));
+      return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+    };
+
+    const inicio = p.horaInicio || p.inicio;
+    const fim = p.horaFim || p.fim;
+    const diff = paraMin(fim) - paraMin(inicio);
+    return diff > 0 ? diff : 0;
+  };
+
+  const perdasBase = perdasDeDisponibilidade.length
+    ? perdasDeDisponibilidade
+    : (Array.isArray(historicoParadas)
+        ? historicoParadas.filter((item) =>
+            filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
+          )
+        : []
+      ).filter(isPerdaReal);
+
+  const summarizePeriod = (snapshotStartISO, snapshotEndISO) => {
+    const snapshotStart = parseISODate(snapshotStartISO);
+    const snapshotEnd = parseISODate(snapshotEndISO);
+    if (!snapshotStart || !snapshotEnd) return null;
+
+    const prodPrincipal = Array.isArray(historicoProducaoReal)
+      ? historicoProducaoReal.filter((item) =>
+          filterData(item, snapshotStartISO, snapshotEndISO)
+        )
+      : [];
+    const prodComOrigens = Array.isArray(historicoProducaoReal)
+      ? historicoProducaoReal.filter((item) =>
+          filterData(item, snapshotStartISO, snapshotEndISO, {
+            ignoreOriginExclusion: true,
+          })
+        )
+      : [];
+    const prod = prodPrincipal.length > 0 ? prodPrincipal : prodComOrigens;
+
+    const prodDays = new Set(
+      prod
+        .map((item) => getItemDateISO(item))
+        .filter((iso) => ISO_DATE_RE.test(iso))
+    );
+
+    const diasContadosSnapshot = new Set();
+    if (snapshotEnd >= snapshotStart) {
+      for (
+        let dt = new Date(snapshotStart);
+        dt <= snapshotEnd;
+        dt = new Date(dt.getTime() + MS_PER_DAY)
+      ) {
+        const iso = dt.toISOString().split("T")[0];
+        const day = dt.getDay();
+        const isWeekend = day === 0 || day === 6;
+        if (!isWeekend || prodDays.has(iso)) {
+          diasContadosSnapshot.add(iso);
+        }
+      }
+    }
+
+    const paradas = Array.isArray(historicoParadas)
+      ? historicoParadas.filter((item) =>
+          filterData(item, snapshotStartISO, snapshotEndISO)
+        )
+      : [];
+
+    const perdas = paradas.filter((p) => {
+      const codMotivo = String(p.codMotivo || p.motivoCodigo || "").toUpperCase();
+      return codMotivo !== "TU001";
+    });
+
+    const paradasPorDiaSnapshot = new Map();
+    perdas.forEach((p) => {
+      const iso = getItemDateISO(p);
+      if (!ISO_DATE_RE.test(iso)) return;
+      paradasPorDiaSnapshot.set(
+        iso,
+        (paradasPorDiaSnapshot.get(iso) || 0) + getDuracaoMin(p)
+      );
+    });
+
+    const diasNoPeriodoSnapshot = new Set([
+      ...prodDays,
+      ...paradasPorDiaSnapshot.keys(),
+    ]).size;
+    const tempoTotalTurnoSnapshot = diasNoPeriodoSnapshot * turnoMin;
+    const tempoParadoSnapshot = perdas.reduce(
+      (acc, p) => acc + getDuracaoMin(p),
+      0
+    );
+    const tempoRodandoSnapshot = Math.max(
+      0,
+      tempoTotalTurnoSnapshot - tempoParadoSnapshot
+    );
+    const disponibilidadeSnapshot =
+      tempoTotalTurnoSnapshot > 0
+        ? (tempoRodandoSnapshot / tempoTotalTurnoSnapshot) * 100
+        : 0;
+
+    let producaoTotalMetrosSnapshot = 0;
+    let producaoTotalKgSnapshot = 0;
+    let producaoBoasSnapshot = 0;
+    let producaoRefugoRetrabalhoSnapshot = 0;
+    prod.forEach((item) => {
+      const qtd = clampNonNegative(Number(item.qtd) || 0);
+      const prodInfo = getProdutoFromItem(item);
+      const compRegistro = Number(item.comp || item.compMetros || 0);
+      const compCatalogo = Number(prodInfo?.comp || 0);
+      const comp =
+        clampNonNegative(
+          prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
+        );
+      producaoTotalMetrosSnapshot += qtd * comp;
+
+      let peso = clampNonNegative(Number(item.pesoTotal) || 0);
+      if (!peso && prodInfo) {
+        if (prodInfo.custom) {
+          const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
+          peso = qtd * comp * kgMetro;
+        } else {
+          peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
+        }
+      }
+      producaoTotalKgSnapshot += peso;
+
+      producaoBoasSnapshot += qtd;
+      producaoRefugoRetrabalhoSnapshot +=
+        clampNonNegative(Number(item.qtdRefugo) || 0) +
+        clampNonNegative(Number(item.qtdRetrabalho) || 0);
+    });
+
+    const performanceSnapshot = calcPerformancePercent(
+      producaoTotalMetrosSnapshot,
+      producaoTotalKgSnapshot,
+      tempoRodandoSnapshot
+    );
+    const producaoTotalPecasSnapshot =
+      producaoBoasSnapshot + producaoRefugoRetrabalhoSnapshot;
+    const qualidadeSnapshot =
+      producaoTotalPecasSnapshot > 0
+        ? (producaoBoasSnapshot / producaoTotalPecasSnapshot) * 100
+        : 100;
+    const oeeSnapshot =
+      (disponibilidadeSnapshot / 100) *
+      (performanceSnapshot / 100) *
+      (qualidadeSnapshot / 100) *
+      100;
+
+    return {
+      oeeGlobal: oeeSnapshot,
+      disponibilidade: disponibilidadeSnapshot,
+      performance: performanceSnapshot,
+      qualidade: qualidadeSnapshot,
+      producaoTotalKg: producaoTotalKgSnapshot,
+    };
+  };
+
+  const paradasPorDia = new Map();
+  perdasBase.forEach((p) => {
+    const iso = getItemDateISO(p);
+    if (!ISO_DATE_RE.test(iso)) return;
+    paradasPorDia.set(iso, (paradasPorDia.get(iso) || 0) + getDuracaoMin(p));
+  });
+
+  const diasNoPeriodo = new Set([...prodDiasSet, ...paradasPorDia.keys()]).size;
+  const tempoTotalTurnoMin = diasNoPeriodo * (Number(turnoHoras) || 0) * 60;
+
+  const tempoParadoMin = perdasBase.reduce(
+    (acc, p) => acc + getDuracaoMin(p),
+    0
+  );
+
+  const tempoRodandoMin = Math.max(0, tempoTotalTurnoMin - tempoParadoMin);
+  const disponibilidade =
+    tempoTotalTurnoMin > 0
+      ? (tempoRodandoMin / tempoTotalTurnoMin) * 100
+      : 0;
+
+  const janelaDuracaoMap = new Map();
+  const janelaOcorrenciasMap = new Map();
+  perdasBase.forEach((p) => {
+    const cod = String(p.codMotivo || p.motivoCodigo || "").trim().toUpperCase();
+    if (cod === "PP006") return;
+    const ini = p.horaInicio || p.inicio || p.inicioNorm;
+    const rawHour = String(ini || "").split(":")[0];
+    const hour = Number(rawHour);
+    if (!Number.isFinite(hour) || hour < 0 || hour > 23) return;
+    const slot = `${String(hour).padStart(2, "0")}:00`;
+    const dur = getDuracaoMin(p);
+    janelaDuracaoMap.set(slot, (janelaDuracaoMap.get(slot) || 0) + dur);
+    janelaOcorrenciasMap.set(slot, (janelaOcorrenciasMap.get(slot) || 0) + 1);
+  });
+
+  const janelaCriticaData = Array.from({ length: 24 }, (_, hour) => {
+    const slot = `${String(hour).padStart(2, "0")}:00`;
+    return {
+      slot,
+      duracao: Number((janelaDuracaoMap.get(slot) || 0).toFixed(1)),
+      ocorrencias: janelaOcorrenciasMap.get(slot) || 0,
+    };
+  });
+  const janelaCriticaPrincipal = janelaCriticaData.reduce(
+    (max, item) => (item.duracao > max.duracao ? item : max),
+    { slot: "--", duracao: 0, ocorrencias: 0 }
+  );
+          
+  // --- CÃLCULO DE PRODUÃ‡ÃƒO ---
+  let producaoTotalPcs = 0;
+  let producaoTotalKg = 0;
+  let producaoTotalMetros = 0;
+  let producaoTotalRefugoRetrabalho = 0;
+  const dailyMap = {};
+
+  if (endDate >= startDate) {
+    for (
+      let dt = new Date(startDate);
+      dt <= endDate;
+      dt = new Date(dt.getTime() + MS_PER_DAY)
+    ) {
+      const iso = dt.toISOString().split("T")[0];
+      dailyMap[iso] = {
+        date: iso,
+        pieces: 0,
+        weightKg: 0,
+        meters: 0,
+        refugoRetrabalho: 0,
+        paradasMin: paradasPorDia.get(iso) || 0,
+        counted: diasContados.has(iso),
+        turnoMin,
+      };
+    }
+  }
+
+  prodFiltrada.forEach((item) => {
+    const iso = getItemDateISO(item);
+    const qtd = clampNonNegative(Number(item.qtd) || 0);
+    const prodInfo = getProdutoFromItem(item);
+    const compRegistro = Number(item.comp || item.compMetros || 0);
+    const compCatalogo = Number(prodInfo?.comp || 0);
+    const comp =
+      clampNonNegative(
+        prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
+      );
+
+    producaoTotalPcs += qtd;
+    producaoTotalMetros += qtd * comp;
+
+    // Usa peso jÃ¡ salvo no registro; se nÃ£o houver, calcula a partir do catÃ¡logo
+    let peso = clampNonNegative(Number(item.pesoTotal) || 0);
+    if (!peso) {
+      if (prodInfo) {
+        if (prodInfo.custom) {
+          const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
+          peso = qtd * comp * kgMetro;
+        } else {
+          peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
+        }
+      }
+    }
+
+    producaoTotalKg += peso;
+
+    const refugoRetrabalho =
+      clampNonNegative(Number(item.qtdRefugo) || 0) +
+      clampNonNegative(Number(item.qtdRetrabalho) || 0);
+    producaoTotalRefugoRetrabalho += refugoRetrabalho;
+
+    if (dailyMap[iso]) {
+      dailyMap[iso].pieces += qtd;
+      dailyMap[iso].weightKg += peso;
+      dailyMap[iso].meters += qtd * comp;
+      dailyMap[iso].refugoRetrabalho += refugoRetrabalho;
+    }
+  });
+
+  const dailyProductionData = Object.values(dailyMap)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((d) => ({
+      ...d,
+      label: formatDateBR(d.date).slice(0, 5),
+      disponibilidadeDia:
+        d.counted && d.turnoMin > 0
+          ? ((Math.max(0, d.turnoMin - d.paradasMin) / d.turnoMin) * 100)
+          : 0,
+      performanceDia:
+        d.counted && Math.max(0, d.turnoMin - d.paradasMin) > 0
+          ? (d.meters / (Math.max(0, d.turnoMin - d.paradasMin) * velocidadeMpm)) * 100
+          : 0,
+      qualidadeDia:
+        d.pieces + d.refugoRetrabalho > 0
+          ? (d.pieces / (d.pieces + d.refugoRetrabalho)) * 100
+          : 100,
+      weightKg: Number(d.weightKg.toFixed(1)),
+    }));
+
+  // --- PARETO (TOP 5) ---
+  const motivosMap = {};
+  const motivosLabelMap = {};
+  const perdasParaPareto = perdasBase;
+
+  const motivosRegistrosMap = {};
+  perdasParaPareto.forEach((p) => {
+    const key = getMotivoGroupKey(p);
+    const label = sanitizeMojibakeText(
+      p.descMotivo || p.descNorm || p.motivoCodigo || p.codMotivo || "Motivo não informado"
+    );
+    const dur = getDuracaoMin(p);
+    motivosMap[key] = (motivosMap[key] || 0) + dur;
+    if (!motivosLabelMap[key] || label.length > motivosLabelMap[key].length) {
+      motivosLabelMap[key] = label;
+    }
+    if (!motivosRegistrosMap[key]) motivosRegistrosMap[key] = [];
+    motivosRegistrosMap[key].push(p);
+  });
+
+  const paretoParadasData = Object.entries(motivosMap)
+    .map(([key, duracao]) => ({
+      motivo: motivosLabelMap[key] || "Motivo não informado",
+      duracao,
+      registros: motivosRegistrosMap[key] || [],
+    }))
+    .sort((a, b) => b.duracao - a.duracao)
+    .slice(0, 5);
+
+  // OEE
+  const diasPerformance = new Set([...prodDiasSet, ...paradasPorDia.keys()]);
+  const tempoTotalTurnoMinPerf = diasPerformance.size * turnoMin;
+  const tempoParadoMinPerf = Array.from(diasPerformance).reduce(
+    (acc, iso) => acc + (paradasPorDia.get(iso) || 0),
+    0
+  );
+  const tempoRodandoMinPerf = Math.max(0, tempoTotalTurnoMinPerf - tempoParadoMinPerf);
+  const performance = calcPerformancePercent(
+    producaoTotalMetros,
+    producaoTotalKg,
+    tempoRodandoMinPerf
+  );
+  const producaoTotalPecasComPerdas = producaoTotalPcs + producaoTotalRefugoRetrabalho;
+  const qualidade =
+    producaoTotalPecasComPerdas > 0
+      ? (producaoTotalPcs / producaoTotalPecasComPerdas) * 100
+      : 100;
+  const oeeGlobal =
+    (disponibilidade / 100) * (performance / 100) * (qualidade / 100) * 100;
+
+  const diasSpan = Math.max(
+    1,
+    Math.floor((endDate.getTime() - startDate.getTime()) / MS_PER_DAY) + 1
+  );
+  const prevEndDate = new Date(startDate.getTime() - MS_PER_DAY);
+  const prevStartDate = new Date(prevEndDate.getTime() - (diasSpan - 1) * MS_PER_DAY);
+  const prevStartISO = normalizeISODateInput(prevStartDate);
+  const prevEndISO = normalizeISODateInput(prevEndDate);
+  const previousSnapshot = summarizePeriod(prevStartISO, prevEndISO);
+
+  const totalParetoMin = paretoParadasData.reduce(
+    (acc, item) => acc + Number(item.duracao || 0),
+    0
+  );
+  const principalParada = paretoParadasData.length ? paretoParadasData[0] : null;
+  const coberturaParetoTop2 =
+    totalParetoMin > 0
+      ? ((Number(paretoParadasData[0]?.duracao || 0) +
+          Number(paretoParadasData[1]?.duracao || 0)) /
+          totalParetoMin) *
+        100
+      : 0;
+  const ganhoPotencialKg =
+    performance > 0
+      ? Math.max(0, ((40 / performance) - 1) * producaoTotalKg)
+      : 0;
+
+  return {
+    diasNoPeriodo,
+    oeeGlobal,
+    disponibilidade,
+    performance,
+    qualidade,
+    producaoTotalRefugoRetrabalho,
+    tempoTotalTurnoMin,
+    tempoParadoMin,
+    tempoRodandoMin,
+    producaoTotalPcs,
+    producaoTotalKg,
+    dailyProductionData,
+    paretoParadasData,
+    previousSnapshot,
+    principalParada,
+    coberturaParetoTop2,
+    ganhoPotencialKg,
+    janelaCriticaData,
+    janelaCriticaPrincipal,
+  };
+};
+
+// --- GERAÇÃO DE APRESENTAÇÃO PPTX ---
+// Capa → 1 slide por máquina (espelho da tela filtrada) → resumo comparativo.
+// Se houver máquina selecionada no filtro, gera só a dela.
+const montarApresentacaoOee = async ({
+  PptxGenJS,
+  rangeStart,
+  rangeEnd,
+  dataInicioInd,
+  dataFimInd,
+  historicoProducaoReal,
+  historicoParadas,
+  capacidadeDiaria,
+  turnoHoras,
+  velocidadeMpm,
+  maquinaId,
+  maquinasDisponiveis,
+}) => {
+  const prs = new PptxGenJS();
+  prs.layout = "LAYOUT_WIDE"; // 13.33 × 7.5 in
+  prs.title = "Relatório OEE por máquina";
+  prs.author = "OEE Analytics";
+
+  let startISO = normalizeISODateInput(rangeStart || dataInicioInd || todayISO());
+  let endISO = normalizeISODateInput(rangeEnd || dataFimInd || todayISO());
+  if (startISO > endISO) [startISO, endISO] = [endISO, startISO];
+  const periodoLabel = `${formatDateBR(startISO)} a ${formatDateBR(endISO)}`;
+  const geradoEm = new Date().toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+
+  const FONT = "Calibri";
+  const PAL = {
+    bg: "F8FAFC", ink: "0F172A", muted: "64748B", faint: "E2E8F0", line: "CBD5E1",
+    card: "FFFFFF", accent: "4F46E5", accentLt: "EEF2FF",
+    good: "059669", goodLt: "D1FAE5", warn: "D97706", warnLt: "FEF3C7",
+    bad: "DC2626", badLt: "FEE2E2", prod: "22C55E", slate: "334155", peak: "F59E0B",
+  };
+  const W = 13.33;
+  const M = 0.35; // margem lateral
+  const CW = W - M * 2;
+
+  const nf0 = (v) => Math.round(Number(v) || 0).toLocaleString("pt-BR");
+  const pct = (v) => `${(Number(v) || 0).toFixed(1)}%`;
+  const pp = (v) => `${v > 0 ? "+" : ""}${(Number(v) || 0).toFixed(1)} p.p.`;
+  const truncate = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
+  const statusColor = (value, target) => {
+    const d = (Number(value) || 0) - target;
+    if (d >= 0) return PAL.good;
+    if (d >= -10) return PAL.warn;
+    return PAL.bad;
+  };
+  const txt = (slide, text, opts) =>
+    slide.addText(text, { fontFace: FONT, color: PAL.ink, margin: 0, ...opts });
+  const card = (slide, x, y, w, h, fill = PAL.card) =>
+    slide.addShape(prs.ShapeType.rect, { x, y, w, h, fill: { color: fill }, line: { color: PAL.faint, width: 0.75 } });
+
+  const addHeader = (slide, titulo, subtitulo) => {
+    slide.background = { color: PAL.bg };
+    slide.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: W, h: 0.62, fill: { color: PAL.ink }, line: { type: "none" } });
+    slide.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.09, h: 0.62, fill: { color: PAL.accent }, line: { type: "none" } });
+    txt(slide, titulo, { x: M, y: 0, w: 8.6, h: 0.62, fontSize: 18, bold: true, color: "FFFFFF", valign: "middle" });
+    txt(slide, subtitulo, { x: 8.6, y: 0, w: W - 8.6 - M, h: 0.62, fontSize: 11, color: "CBD5E1", align: "right", valign: "middle" });
+  };
+  const addFooter = (slide, n) => {
+    txt(slide, `Dashboard OEE  ·  ${periodoLabel}  ·  gerado em ${geradoEm}`, {
+      x: M, y: 7.18, w: CW - 1, h: 0.22, fontSize: 8, color: PAL.muted,
+    });
+    txt(slide, String(n), { x: W - M - 1, y: 7.18, w: 1, h: 0.22, fontSize: 8, color: PAL.muted, align: "right" });
+  };
+
+  const metricasDe = (maqId) =>
+    computeOeeMetrics({
+      rangeStart: startISO,
+      rangeEnd: endISO,
+      dataInicioInd,
+      dataFimInd,
+      historicoProducaoReal,
+      historicoParadas,
+      capacidadeDiaria,
+      turnoHoras,
+      velocidadeMpm,
+      maquinaId: maqId,
+      maquinasDisponiveis,
+    });
+
+  // máquinas no escopo (selecionada, ou todas com produção/parada no período)
+  const candidatas = maquinaId
+    ? maquinasDisponiveis.filter((m) => m.id === maquinaId || m.nomeExibicao === maquinaId)
+    : maquinasDisponiveis;
+  const maquinas = candidatas
+    .map((m) => ({ ...m, met: metricasDe(m.id) }))
+    .filter((m) => maquinaId || m.met.producaoTotalPcs > 0 || m.met.tempoParadoMin > 0);
+
+  if (!maquinas.length) return null;
+
+  // Consolidado: soma as máquinas (cada uma com seu próprio turno). A conta
+  // "todas as máquinas" da tela usa um turno só para todas, o que distorce o total.
+  const consolidar = () => {
+    const todas = metricasDe(""); // só para o pareto geral de motivos
+    const soma = (k) => maquinas.reduce((acc, m) => acc + (Number(m.met[k]) || 0), 0);
+    const turno = soma("tempoTotalTurnoMin");
+    const parado = soma("tempoParadoMin");
+    const rodando = maquinas.reduce((acc, m) => acc + Math.max(0, m.met.tempoTotalTurnoMin - m.met.tempoParadoMin), 0);
+    const pecas = soma("producaoTotalPcs");
+    const perdas = soma("producaoTotalRefugoRetrabalho");
+    const disponibilidade = turno > 0 ? (Math.max(0, turno - parado) / turno) * 100 : 0;
+    const performance = rodando > 0
+      ? maquinas.reduce((acc, m) => acc + m.met.performance * Math.max(0, m.met.tempoTotalTurnoMin - m.met.tempoParadoMin), 0) / rodando
+      : 0;
+    const qualidade = pecas + perdas > 0 ? (pecas / (pecas + perdas)) * 100 : 100;
+    return {
+      oeeGlobal: (disponibilidade / 100) * (performance / 100) * (qualidade / 100) * 100,
+      disponibilidade,
+      performance,
+      qualidade,
+      tempoTotalTurnoMin: turno,
+      tempoParadoMin: parado,
+      producaoTotalPcs: pecas,
+      producaoTotalKg: soma("producaoTotalKg"),
+      paretoParadasData: todas.paretoParadasData,
+    };
+  };
+  const geral = maquinaId ? maquinas[0].met : consolidar();
+  let pagina = 0;
+
+  // ═════════════════════════ CAPA ═════════════════════════
+  {
+    const sl = prs.addSlide();
+    pagina += 1;
+    sl.background = { color: PAL.ink };
+    sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.16, h: 7.5, fill: { color: PAL.accent }, line: { type: "none" } });
+    txt(sl, "RELATÓRIO DE PERFORMANCE", { x: 0.9, y: 2.0, w: 11, h: 0.4, fontSize: 14, bold: true, color: "A5B4FC", charSpacing: 3 });
+    txt(sl, maquinaId ? maquinas[0].nomeExibicao : "OEE por máquina", { x: 0.9, y: 2.45, w: 11.5, h: 1.1, fontSize: 44, bold: true, color: "FFFFFF" });
+    txt(sl, periodoLabel, { x: 0.9, y: 3.6, w: 11, h: 0.5, fontSize: 20, color: "CBD5E1" });
+    const resumoCapa = maquinaId
+      ? `OEE ${pct(geral.oeeGlobal)}  ·  Disponibilidade ${pct(geral.disponibilidade)}  ·  ${nf0(geral.producaoTotalPcs)} peças`
+      : `${maquinas.length} máquinas  ·  OEE geral ${pct(geral.oeeGlobal)}  ·  Disponibilidade ${pct(geral.disponibilidade)}  ·  ${nf0(geral.producaoTotalPcs)} peças`;
+    txt(sl, resumoCapa, { x: 0.9, y: 4.5, w: 11.5, h: 0.4, fontSize: 14, color: "94A3B8" });
+    txt(sl, `Gerado em ${geradoEm}`, { x: 0.9, y: 6.8, w: 6, h: 0.3, fontSize: 10, color: "64748B" });
+  }
+
+  // ═══════════════════ SLIDE POR MÁQUINA ═══════════════════
+  const slideMaquina = (nome, met) => {
+    const sl = prs.addSlide();
+    pagina += 1;
+    addHeader(sl, truncate(nome, 48), periodoLabel);
+    const prev = met.previousSnapshot || {};
+
+    // 1) Gauges: OEE · Disponibilidade · Performance · Qualidade
+    const gauges = [
+      { label: "OEE", value: met.oeeGlobal, meta: META_KPIS.oeeGlobal, prev: prev.oeeGlobal },
+      { label: "Disponibilidade", value: met.disponibilidade, meta: META_KPIS.disponibilidade, prev: prev.disponibilidade },
+      { label: "Performance", value: met.performance, meta: META_KPIS.performance, prev: prev.performance },
+      { label: "Qualidade", value: met.qualidade, meta: META_KPIS.qualidade, prev: prev.qualidade },
+    ];
+    const gW = (CW - 0.2 * 3) / 4;
+    gauges.forEach((g, i) => {
+      const x = M + i * (gW + 0.2);
+      const y = 0.8;
+      const h = 1.25;
+      const cor = statusColor(g.value, g.meta);
+      card(sl, x, y, gW, h);
+      sl.addShape(prs.ShapeType.rect, { x, y, w: 0.06, h, fill: { color: cor }, line: { type: "none" } });
+      txt(sl, g.label.toUpperCase(), { x: x + 0.22, y: y + 0.12, w: gW - 0.4, h: 0.22, fontSize: 9, bold: true, color: PAL.muted, charSpacing: 1.5 });
+      txt(sl, pct(g.value), { x: x + 0.22, y: y + 0.36, w: gW - 0.4, h: 0.5, fontSize: 28, bold: true, color: cor });
+      const delta = Number.isFinite(Number(g.prev)) ? (Number(g.value) || 0) - Number(g.prev) : null;
+      const linha2 = `Meta ${g.meta}%  ·  ${pp((Number(g.value) || 0) - g.meta)}` +
+        (delta == null ? "" : `   |   vs anterior ${pp(delta)}`);
+      txt(sl, linha2, { x: x + 0.22, y: y + 0.9, w: gW - 0.3, h: 0.24, fontSize: 9, color: PAL.muted });
+    });
+
+    // 2) Indicadores de apoio
+    const pecasDias = met.diasNoPeriodo > 0 ? met.producaoTotalPcs / met.diasNoPeriodo : 0;
+    const jan = met.janelaCriticaPrincipal || { slot: "--", duracao: 0, ocorrencias: 0 };
+    const stats = [
+      { label: "Produção", value: `${nf0(met.producaoTotalPcs)} un.`, sub: `${nf0(met.producaoTotalKg)} kg  ·  ${nf0(pecasDias)} un./dia` },
+      { label: "Tempo parado", value: `${nf0(met.tempoParadoMin)} min`, sub: met.tempoTotalTurnoMin > 0 ? `${pct((met.tempoParadoMin / met.tempoTotalTurnoMin) * 100)} do turno` : "—" },
+      { label: "Tempo de turno", value: `${nf0(met.tempoTotalTurnoMin)} min`, sub: `${met.diasNoPeriodo} dia(s) com registro` },
+      { label: "Janela crítica", value: jan.duracao > 0 ? jan.slot : "—", sub: jan.duracao > 0 ? `${nf0(jan.duracao)} min em ${jan.ocorrencias} parada(s)` : "sem paradas" },
+    ];
+    stats.forEach((s, i) => {
+      const x = M + i * (gW + 0.2);
+      const y = 2.17;
+      card(sl, x, y, gW, 0.78);
+      txt(sl, s.label.toUpperCase(), { x: x + 0.22, y: y + 0.08, w: gW - 0.4, h: 0.2, fontSize: 8, bold: true, color: PAL.muted, charSpacing: 1.2 });
+      txt(sl, s.value, { x: x + 0.22, y: y + 0.27, w: gW - 0.4, h: 0.3, fontSize: 17, bold: true });
+      txt(sl, s.sub, { x: x + 0.22, y: y + 0.56, w: gW - 0.3, h: 0.18, fontSize: 8.5, color: PAL.muted });
+    });
+
+    const chartBase = {
+      fontFace: FONT,
+      catAxisLabelFontFace: FONT,
+      valAxisLabelFontFace: FONT,
+      catAxisLabelColor: PAL.muted,
+      valAxisLabelColor: PAL.muted,
+      catAxisLineShow: true,
+      catAxisLineColor: PAL.line,
+      valAxisLineShow: false,
+      valGridLine: { color: "EEF2F6", style: "solid", size: 0.5 },
+      showLegend: false,
+      dataLabelFontFace: FONT,
+    };
+
+    // 3) Produção diária
+    const yCharts = 3.08;
+    const hCharts = 2.3;
+    const wProd = 7.55;
+    card(sl, M, yCharts, wProd, hCharts);
+    txt(sl, "Produção diária (peças)", { x: M + 0.2, y: yCharts + 0.1, w: 5, h: 0.26, fontSize: 11, bold: true });
+    const daily = met.dailyProductionData || [];
+    if (daily.some((d) => d.pieces > 0)) {
+      sl.addChart(prs.ChartType.bar, [{ name: "Peças", labels: daily.map((d) => d.label), values: daily.map((d) => d.pieces) }], {
+        ...chartBase,
+        x: M + 0.1, y: yCharts + 0.38, w: wProd - 0.2, h: hCharts - 0.45,
+        barDir: "col",
+        barGapWidthPct: 40,
+        chartColors: [PAL.prod],
+        catAxisLabelFontSize: daily.length > 20 ? 7 : 8,
+        valAxisLabelFontSize: 8,
+        valAxisLabelFormatCode: "#,##0",
+        showValue: daily.length <= 23,
+        dataLabelFontSize: 7,
+        dataLabelColor: PAL.slate,
+        dataLabelFormatCode: "#,##0;;;",
+        dataLabelPosition: "outEnd",
+      });
+    } else {
+      txt(sl, "Sem produção apontada no período.", { x: M + 0.2, y: yCharts + 1.0, w: wProd - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
+    }
+
+    // 4) Top 5 motivos de parada
+    const xPar = M + wProd + 0.2;
+    const wPar = CW - wProd - 0.2;
+    card(sl, xPar, yCharts, wPar, hCharts);
+    const pareto = met.paretoParadasData || [];
+    const totPar = met.tempoParadoMin || 0;
+    txt(sl, "Top 5 motivos de parada", { x: xPar + 0.2, y: yCharts + 0.1, w: wPar - 0.4, h: 0.26, fontSize: 11, bold: true });
+    if (pareto.length) {
+      sl.addChart(prs.ChartType.bar, [{
+        name: "Minutos",
+        labels: pareto.map((p) => truncate(p.motivo, 30)),
+        values: pareto.map((p) => Math.round(p.duracao)),
+      }], {
+        ...chartBase,
+        x: xPar + 0.05, y: yCharts + 0.38, w: wPar - 0.15, h: hCharts - 0.45,
+        barDir: "bar",
+        barGapWidthPct: 45,
+        chartColors: [PAL.bad],
+        catAxisOrientation: "maxMin",
+        catAxisLabelFontSize: 8,
+        valAxisHidden: true,
+        valGridLine: { style: "none" },
+        showValue: true,
+        dataLabelFontSize: 8,
+        dataLabelColor: PAL.ink,
+        dataLabelFormatCode: '#,##0" min"',
+        dataLabelPosition: "outEnd",
+      });
+    } else {
+      txt(sl, "Sem paradas registradas no período.", { x: xPar + 0.2, y: yCharts + 1.0, w: wPar - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
+    }
+
+    // 5) Janela crítica por horário
+    const yJan = yCharts + hCharts + 0.14;
+    const hJan = 7.08 - yJan;
+    card(sl, M, yJan, CW, hJan);
+    txt(sl, "Janela crítica por horário (min parados por hora de início)", { x: M + 0.2, y: yJan + 0.08, w: 8, h: 0.24, fontSize: 11, bold: true });
+    const janData = met.janelaCriticaData || [];
+    if (janData.some((j) => j.duracao > 0)) {
+      const picoIdx = janData.reduce((best, j, i) => (j.duracao > janData[best].duracao ? i : best), 0);
+      txt(sl, `Pico: ${janData[picoIdx].slot} (${nf0(janData[picoIdx].duracao)} min)`, {
+        x: M + CW - 3.2, y: yJan + 0.08, w: 3.0, h: 0.24, fontSize: 9.5, color: PAL.warn, bold: true, align: "right",
+      });
+      sl.addChart(prs.ChartType.bar, [
+        { name: "Parado", labels: janData.map((j) => j.slot.slice(0, 2) + "h"), values: janData.map((j, i) => (i === picoIdx ? 0 : Math.round(j.duracao))) },
+        { name: "Pico", labels: janData.map((j) => j.slot.slice(0, 2) + "h"), values: janData.map((j, i) => (i === picoIdx ? Math.round(j.duracao) : 0)) },
+      ], {
+        ...chartBase,
+        x: M + 0.1, y: yJan + 0.32, w: CW - 0.2, h: hJan - 0.36,
+        barDir: "col",
+        barGrouping: "stacked",
+        overlap: 100,
+        barGapWidthPct: 35,
+        chartColors: [PAL.slate, PAL.peak],
+        catAxisLabelFontSize: 8,
+        valAxisLabelFontSize: 7,
+        valAxisLabelFormatCode: "#,##0",
+        showValue: true,
+        dataLabelFontSize: 7,
+        dataLabelColor: "FFFFFF",
+        dataLabelFormatCode: "#,##0;;;",
+      });
+    } else {
+      txt(sl, "Sem paradas com horário de início no período.", { x: M + 0.2, y: yJan + 0.6, w: CW - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
+    }
+
+    // leitura rápida (canto do card de motivos)
+    if (pareto.length && totPar > 0) {
+      const p0 = pareto[0];
+      txt(sl, `${pct((p0.duracao / totPar) * 100)} do parado`, {
+        x: xPar + wPar - 1.9, y: yCharts + 0.11, w: 1.7, h: 0.24, fontSize: 9, color: PAL.bad, bold: true, align: "right",
+      });
+    }
+
+    addFooter(sl, pagina);
+  };
+
+  maquinas.forEach((m) => slideMaquina(m.nomeExibicao, m.met));
+
+  // ═══════════════════════ RESUMO ═══════════════════════
+  if (maquinas.length > 1) {
+    const linhas = [...maquinas].sort((a, b) => b.met.oeeGlobal - a.met.oeeGlobal || b.met.disponibilidade - a.met.disponibilidade);
+
+    // destaques
+    const porDisp = [...maquinas].sort((a, b) => a.met.disponibilidade - b.met.disponibilidade);
+    const porParado = [...maquinas].sort((a, b) => b.met.tempoParadoMin - a.met.tempoParadoMin);
+    const porProd = [...maquinas].sort((a, b) => b.met.producaoTotalPcs - a.met.producaoTotalPcs);
+    const motivoGeral = geral.paretoParadasData?.[0];
+    const destaques = [
+      { titulo: "Maior tempo parado", valor: porParado[0].nomeExibicao, detalhe: `${nf0(porParado[0].met.tempoParadoMin)} min · ${pct(porParado[0].met.tempoTotalTurnoMin > 0 ? (porParado[0].met.tempoParadoMin / porParado[0].met.tempoTotalTurnoMin) * 100 : 0)} do turno`, cor: PAL.bad },
+      { titulo: "Menor disponibilidade", valor: porDisp[0].nomeExibicao, detalhe: `${pct(porDisp[0].met.disponibilidade)} · meta ${META_KPIS.disponibilidade}%`, cor: PAL.warn },
+      { titulo: "Maior produção", valor: porProd[0].nomeExibicao, detalhe: `${nf0(porProd[0].met.producaoTotalPcs)} un. · ${nf0(porProd[0].met.producaoTotalKg)} kg`, cor: PAL.good },
+      { titulo: "Motivo nº 1 (geral)", valor: motivoGeral ? truncate(motivoGeral.motivo, 34) : "—", detalhe: motivoGeral ? `${nf0(motivoGeral.duracao)} min · ${pct(geral.tempoParadoMin > 0 ? (motivoGeral.duracao / geral.tempoParadoMin) * 100 : 0)} do parado` : "", cor: PAL.accent },
+    ];
+
+    const header = ["Máquina", "OEE", "Disp.", "Perf.", "Qual.", "Produção (un.)", "Parado (min)", "% turno", "Principal motivo"].map((t, i) => ({
+      text: t,
+      options: { bold: true, color: "FFFFFF", fill: { color: PAL.ink }, align: i === 0 || i === 8 ? "left" : "center" },
+    }));
+    const cel = (text, extra = {}) => ({ text, options: { align: "center", ...extra } });
+    const corPct = (v, meta) => ({ color: statusColor(v, meta), bold: true });
+    const body = linhas.map((m, idx) => {
+      const t = m.met;
+      const fill = { color: idx % 2 ? "F8FAFC" : "FFFFFF" };
+      const pctTurno = t.tempoTotalTurnoMin > 0 ? (t.tempoParadoMin / t.tempoTotalTurnoMin) * 100 : 0;
+      return [
+        { text: truncate(m.nomeExibicao, 30), options: { bold: true, fill } },
+        cel(pct(t.oeeGlobal), { ...corPct(t.oeeGlobal, META_KPIS.oeeGlobal), fill }),
+        cel(pct(t.disponibilidade), { ...corPct(t.disponibilidade, META_KPIS.disponibilidade), fill }),
+        cel(pct(t.performance), { ...corPct(t.performance, META_KPIS.performance), fill }),
+        cel(pct(t.qualidade), { ...corPct(t.qualidade, META_KPIS.qualidade), fill }),
+        cel(nf0(t.producaoTotalPcs), { fill }),
+        cel(nf0(t.tempoParadoMin), { fill }),
+        cel(pct(pctTurno), { fill }),
+        { text: truncate(t.paretoParadasData?.[0]?.motivo || "—", 34), options: { color: PAL.muted, fill } },
+      ];
+    });
+    const totalRow = [
+      { text: "Total / geral", options: { bold: true, fill: { color: PAL.accentLt } } },
+      cel(pct(geral.oeeGlobal), { ...corPct(geral.oeeGlobal, META_KPIS.oeeGlobal), fill: { color: PAL.accentLt } }),
+      cel(pct(geral.disponibilidade), { ...corPct(geral.disponibilidade, META_KPIS.disponibilidade), fill: { color: PAL.accentLt } }),
+      cel(pct(geral.performance), { ...corPct(geral.performance, META_KPIS.performance), fill: { color: PAL.accentLt } }),
+      cel(pct(geral.qualidade), { ...corPct(geral.qualidade, META_KPIS.qualidade), fill: { color: PAL.accentLt } }),
+      cel(nf0(geral.producaoTotalPcs), { bold: true, fill: { color: PAL.accentLt } }),
+      cel(nf0(geral.tempoParadoMin), { bold: true, fill: { color: PAL.accentLt } }),
+      cel(pct(geral.tempoTotalTurnoMin > 0 ? (geral.tempoParadoMin / geral.tempoTotalTurnoMin) * 100 : 0), { bold: true, fill: { color: PAL.accentLt } }),
+      { text: truncate(motivoGeral?.motivo || "—", 34), options: { color: PAL.muted, fill: { color: PAL.accentLt } } },
+    ];
+
+    // quebra a tabela em páginas para não estourar o slide
+    const POR_PAGINA = 12;
+    const blocos = [];
+    for (let i = 0; i < body.length; i += POR_PAGINA) blocos.push(body.slice(i, i + POR_PAGINA));
+
+    blocos.forEach((bloco, bi) => {
+      const sl = prs.addSlide();
+      pagina += 1;
+      addHeader(sl, blocos.length > 1 ? `Resumo do período (${bi + 1}/${blocos.length})` : "Resumo do período", periodoLabel);
+
+      let yTab = 0.8;
+      if (bi === 0) {
+        const dW = (CW - 0.2 * 3) / 4;
+        destaques.forEach((d, i) => {
+          const x = M + i * (dW + 0.2);
+          card(sl, x, 0.8, dW, 1.05);
+          sl.addShape(prs.ShapeType.rect, { x, y: 0.8, w: 0.06, h: 1.05, fill: { color: d.cor }, line: { type: "none" } });
+          txt(sl, d.titulo.toUpperCase(), { x: x + 0.22, y: 0.9, w: dW - 0.35, h: 0.2, fontSize: 8, bold: true, color: PAL.muted, charSpacing: 1.2 });
+          txt(sl, truncate(d.valor, 30), { x: x + 0.22, y: 1.12, w: dW - 0.35, h: 0.36, fontSize: 15, bold: true, color: d.cor, fit: "shrink" });
+          txt(sl, d.detalhe, { x: x + 0.22, y: 1.5, w: dW - 0.35, h: 0.22, fontSize: 9, color: PAL.muted });
+        });
+        yTab = 2.05;
+      }
+
+      const rows = [header, ...bloco];
+      if (bi === blocos.length - 1) rows.push(totalRow);
+      const rowH = Math.min(0.36, (6.8 - yTab) / rows.length);
+      sl.addTable(rows, {
+        x: M, y: yTab, w: CW,
+        colW: [2.75, 0.85, 0.85, 0.85, 0.85, 1.3, 1.15, 0.9, 3.13],
+        rowH,
+        fontFace: FONT,
+        fontSize: 10,
+        color: PAL.ink,
+        valign: "middle",
+        border: { type: "solid", color: PAL.faint, pt: 0.5 },
+        margin: [0, 0.08, 0, 0.08],
+      });
+      txt(sl, `Ordenado por OEE. Total = soma das máquinas listadas (turno de cada máquina). Cores: verde = na meta · laranja = até 10 p.p. abaixo · vermelho = mais de 10 p.p. abaixo. Metas: OEE ${META_KPIS.oeeGlobal}% · Disp. ${META_KPIS.disponibilidade}% · Perf. ${META_KPIS.performance}% · Qual. ${META_KPIS.qualidade}%.`, {
+        x: M, y: 6.92, w: CW, h: 0.22, fontSize: 8, color: PAL.muted, italic: true,
+      });
+      addFooter(sl, pagina);
+    });
+  }
+
+  const slugMaq = maquinaId
+    ? `-${normalizeMachineToken(maquinas[0].nomeExibicao).toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+    : "";
+  return { prs, fileName: `apresentacao-oee${slugMaq}-${startISO}-${endISO}.pptx` };
+};
+
+
 export default function OeeDashboard({
   historicoProducaoReal,
   historicoParadas,
@@ -651,615 +1684,22 @@ export default function OeeDashboard({
     ganhoPotencialKg,
     janelaCriticaData,
     janelaCriticaPrincipal,
-  } = useMemo(() => {
-    let startISO = normalizeISODateInput(
-      rangeStart || dataInicioInd || todayISO()
-    );
-    let endISO = normalizeISODateInput(rangeEnd || dataFimInd || todayISO());
-
-    if (ISO_DATE_RE.test(startISO) && ISO_DATE_RE.test(endISO) && startISO > endISO) {
-      const tmp = startISO;
-      startISO = endISO;
-      endISO = tmp;
-    }
-
-    const startDate = parseISODate(startISO);
-    const endDate = parseISODate(endISO);
-    if (!startDate || !endDate) {
-      return {
-        diasNoPeriodo: 0,
-        oeeGlobal: 0,
-        disponibilidade: 0,
-        performance: 0,
-        qualidade: 0,
-        tempoTotalTurnoMin: 0,
-        tempoParadoMin: 0,
-        tempoRodandoMin: 0,
-        producaoTotalPcs: 0,
-        producaoTotalKg: 0,
-        producaoTotalRefugoRetrabalho: 0,
-        dailyProductionData: [],
-        paretoParadasData: [],
-        previousSnapshot: null,
-        principalParada: null,
-        coberturaParetoTop2: 0,
-        ganhoPotencialKg: 0,
-        janelaCriticaData: [],
-        janelaCriticaPrincipal: { slot: "--", duracao: 0, ocorrencias: 0 },
-      };
-    }
-
-    const maquinaSelecionadaObj = maquinaId
-      ? maquinasDisponiveis.find(
-          (m) =>
-            m.id === maquinaId ||
-            m.maquinaId === maquinaId ||
-            m.id === maquinaId ||
-            m.nomeExibicao === maquinaId
-        )
-      : null;
-    const nomeSelecionado = maquinaSelecionadaObj?.nomeExibicao || "";
-    // Máquinas retiradas de uso (ex.: Conformadora de Telhas) não devem
-    // entrar em nenhum total do OEE, mesmo com "Todas as Máquinas" selecionado.
-    const maquinasInativasKeysOee = new Set(
-      CATALOGO_MAQUINAS.filter((m) => !m.ativo).map((m) =>
-        normalizeMachineToken(String(m.maquinaId || m.nomeExibicao || ""))
-      )
-    );
-    const turnoMin = (Number(turnoHoras) || 0) * 60;
-    const capacidadeKgDia = Number(capacidadeDiaria) || 0;
-    const capacidadeKgMin = turnoMin > 0 ? capacidadeKgDia / turnoMin : 0;
-    const produtoByCode = new Map(
-      (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
-        normalizeProductCode(p?.cod),
-        p,
-      ])
-    );
-    const produtoByDesc = new Map(
-      (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
-        normalizeTextToken(p?.desc),
-        p,
-      ])
-    );
-    const getProdutoInfo = (cod) => produtoByCode.get(normalizeProductCode(cod));
-    const getProdutoFromItem = (item) => {
-      const codeCandidates = [
-        item?.cod,
-        item?.codigo,
-        item?.CODIGO,
-        item?.codProduto,
-        item?.produtoCodigo,
-      ];
-      for (const code of codeCandidates) {
-        const foundByCode = getProdutoInfo(code);
-        if (foundByCode) return foundByCode;
-      }
-      const descCandidates = [item?.desc, item?.descricao, item?.DESCRICAO];
-      for (const desc of descCandidates) {
-        const foundByDesc = produtoByDesc.get(normalizeTextToken(desc));
-        if (foundByDesc) return foundByDesc;
-      }
-      return null;
-    };
-    const calcPerformancePercent = (metros, kg, tempoMin) => {
-      const idealMetros = tempoMin * velocidadeMpm;
-      if (idealMetros > 0 && metros > 0) {
-        return (metros / idealMetros) * 100;
-      }
-      const idealKg = tempoMin * capacidadeKgMin;
-      if (idealKg > 0 && kg > 0) {
-        return (kg / idealKg) * 100;
-      }
-      return 0;
-    };
-
-    // --- FUNÃ‡ÃƒO DE FILTRO CENTRALIZADA (CORRIGIDA) ---
-    const filterData = (
-      item,
-      rangeStartFilter = startISO,
-      rangeEndFilter = endISO,
-      options = {}
-    ) => {
-        const { ignoreOriginExclusion = false } = options;
-        // 1. Filtro de Data
-        const itemISO = getItemDateISO(item);
-        if (!itemISO) return false;
-        const dataOk =
-          ISO_DATE_RE.test(itemISO) && itemISO >= rangeStartFilter && itemISO <= rangeEndFilter;
-        
-        // 2. Filtro de MÃ¡quina (aceita id ou nome)
-        const machineCandidates = [
-          item.maquinaId,
-          item.maquinaid,
-          item.maquina,
-          item.maquinaNome,
-          item.maquinaExibicao,
-          item.nomeMaquina,
-          item.equipamento,
-          item.eqp,
-        ];
-        const machineTokens = machineCandidates
-          .map((value) => normalizeMachineToken(value))
-          .filter(Boolean);
-        const tokenSelecionado = normalizeMachineToken(maquinaId);
-        const tokenNomeSelecionado = normalizeMachineToken(nomeSelecionado);
-        const selectedTokens = [tokenSelecionado, tokenNomeSelecionado].filter(Boolean);
-
-        const maquinaAtivaOk = !machineTokens.some((tk) => maquinasInativasKeysOee.has(tk));
-
-        const maquinaOk =
-          maquinaAtivaOk &&
-          (!maquinaId ||
-            selectedTokens.some((tkSel) => machineTokens.some((tkReg) => tkReg === tkSel)));
-
-        const isProducao =
-          "cod" in item || "qtd" in item || "pesoTotal" in item || "pesoPorPeca" in item;
-        const origem = String(item.origem || "").toUpperCase();
-        const origemOk =
-          ignoreOriginExclusion ||
-          !isProducao ||
-          ORIGENS_PERMITIDAS_OEE.has(origem);
-
-        return dataOk && maquinaOk && origemOk;
-    };
-
-    const prodFiltradaPrincipal = Array.isArray(historicoProducaoReal)
-      ? historicoProducaoReal.filter(filterData)
-      : [];
-    const prodFiltradaComOrigens = Array.isArray(historicoProducaoReal)
-      ? historicoProducaoReal.filter((item) =>
-          filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
-        )
-      : [];
-    const prodFiltrada =
-      prodFiltradaPrincipal.length > 0 ? prodFiltradaPrincipal : prodFiltradaComOrigens;
-
-    const prodDiasSet = new Set(
-      prodFiltrada
-        .map((item) => getItemDateISO(item))
-        .filter((iso) => ISO_DATE_RE.test(iso))
-    );
-
-    const diasContados = new Set();
-    if (endDate >= startDate) {
-      for (
-        let dt = new Date(startDate);
-        dt <= endDate;
-        dt = new Date(dt.getTime() + MS_PER_DAY)
-      ) {
-        const iso = dt.toISOString().split("T")[0];
-        const day = dt.getDay();
-        const isWeekend = day === 0 || day === 6;
-        if (!isWeekend || prodDiasSet.has(iso)) {
-          diasContados.add(iso);
-        }
-      }
-    }
-
-    const paradasFiltradas = Array.isArray(historicoParadas)
-      ? historicoParadas.filter(filterData)
-      : [];
-
-    // --- CÃLCULO DE PARADAS ---
-    // Filtra apenas perdas reais (exclui TU001 que é produção)
-    const isPerdaReal = (p) => {
-      const codMotivo = String(p.codMotivo || p.motivoCodigo || "")
-        .trim()
-        .toUpperCase();
-      return codMotivo !== "TU001";
-    };
-    const perdasDeDisponibilidade = paradasFiltradas.filter(isPerdaReal);
-
-    const getDuracaoMin = (p) => {
-      const parseMinutes = (value) => {
-        if (value == null) return 0;
-        if (typeof value === "number" && Number.isFinite(value)) return value;
-        const raw = String(value).trim().replace(",", ".");
-        const num = Number(raw);
-        if (Number.isFinite(num)) return num;
-        const match = raw.match(/-?\d+(\.\d+)?/);
-        return match ? Number(match[0]) : 0;
-      };
-
-      const direto = parseMinutes(p.duracao) || parseMinutes(p.duracaoMinutos);
-      if (direto) return direto;
-
-      const paraMin = (hhmm) => {
-        if (!hhmm || typeof hhmm !== "string" || !hhmm.includes(":")) return 0;
-        const [h, m] = hhmm.split(":").map((v) => Number(v));
-        return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
-      };
-
-      const inicio = p.horaInicio || p.inicio;
-      const fim = p.horaFim || p.fim;
-      const diff = paraMin(fim) - paraMin(inicio);
-      return diff > 0 ? diff : 0;
-    };
-
-    const perdasBase = perdasDeDisponibilidade.length
-      ? perdasDeDisponibilidade
-      : (Array.isArray(historicoParadas)
-          ? historicoParadas.filter((item) =>
-              filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
-            )
-          : []
-        ).filter(isPerdaReal);
-
-    const summarizePeriod = (snapshotStartISO, snapshotEndISO) => {
-      const snapshotStart = parseISODate(snapshotStartISO);
-      const snapshotEnd = parseISODate(snapshotEndISO);
-      if (!snapshotStart || !snapshotEnd) return null;
-
-      const prodPrincipal = Array.isArray(historicoProducaoReal)
-        ? historicoProducaoReal.filter((item) =>
-            filterData(item, snapshotStartISO, snapshotEndISO)
-          )
-        : [];
-      const prodComOrigens = Array.isArray(historicoProducaoReal)
-        ? historicoProducaoReal.filter((item) =>
-            filterData(item, snapshotStartISO, snapshotEndISO, {
-              ignoreOriginExclusion: true,
-            })
-          )
-        : [];
-      const prod = prodPrincipal.length > 0 ? prodPrincipal : prodComOrigens;
-
-      const prodDays = new Set(
-        prod
-          .map((item) => getItemDateISO(item))
-          .filter((iso) => ISO_DATE_RE.test(iso))
-      );
-
-      const diasContadosSnapshot = new Set();
-      if (snapshotEnd >= snapshotStart) {
-        for (
-          let dt = new Date(snapshotStart);
-          dt <= snapshotEnd;
-          dt = new Date(dt.getTime() + MS_PER_DAY)
-        ) {
-          const iso = dt.toISOString().split("T")[0];
-          const day = dt.getDay();
-          const isWeekend = day === 0 || day === 6;
-          if (!isWeekend || prodDays.has(iso)) {
-            diasContadosSnapshot.add(iso);
-          }
-        }
-      }
-
-      const paradas = Array.isArray(historicoParadas)
-        ? historicoParadas.filter((item) =>
-            filterData(item, snapshotStartISO, snapshotEndISO)
-          )
-        : [];
-
-      const perdas = paradas.filter((p) => {
-        const codMotivo = String(p.codMotivo || p.motivoCodigo || "").toUpperCase();
-        return codMotivo !== "TU001";
-      });
-
-      const paradasPorDiaSnapshot = new Map();
-      perdas.forEach((p) => {
-        const iso = getItemDateISO(p);
-        if (!ISO_DATE_RE.test(iso)) return;
-        paradasPorDiaSnapshot.set(
-          iso,
-          (paradasPorDiaSnapshot.get(iso) || 0) + getDuracaoMin(p)
-        );
-      });
-
-      const diasNoPeriodoSnapshot = new Set([
-        ...prodDays,
-        ...paradasPorDiaSnapshot.keys(),
-      ]).size;
-      const tempoTotalTurnoSnapshot = diasNoPeriodoSnapshot * turnoMin;
-      const tempoParadoSnapshot = perdas.reduce(
-        (acc, p) => acc + getDuracaoMin(p),
-        0
-      );
-      const tempoRodandoSnapshot = Math.max(
-        0,
-        tempoTotalTurnoSnapshot - tempoParadoSnapshot
-      );
-      const disponibilidadeSnapshot =
-        tempoTotalTurnoSnapshot > 0
-          ? (tempoRodandoSnapshot / tempoTotalTurnoSnapshot) * 100
-          : 0;
-
-      let producaoTotalMetrosSnapshot = 0;
-      let producaoTotalKgSnapshot = 0;
-      let producaoBoasSnapshot = 0;
-      let producaoRefugoRetrabalhoSnapshot = 0;
-      prod.forEach((item) => {
-        const qtd = clampNonNegative(Number(item.qtd) || 0);
-        const prodInfo = getProdutoFromItem(item);
-        const compRegistro = Number(item.comp || item.compMetros || 0);
-        const compCatalogo = Number(prodInfo?.comp || 0);
-        const comp =
-          clampNonNegative(
-            prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
-          );
-        producaoTotalMetrosSnapshot += qtd * comp;
-
-        let peso = clampNonNegative(Number(item.pesoTotal) || 0);
-        if (!peso && prodInfo) {
-          if (prodInfo.custom) {
-            const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
-            peso = qtd * comp * kgMetro;
-          } else {
-            peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
-          }
-        }
-        producaoTotalKgSnapshot += peso;
-
-        producaoBoasSnapshot += qtd;
-        producaoRefugoRetrabalhoSnapshot +=
-          clampNonNegative(Number(item.qtdRefugo) || 0) +
-          clampNonNegative(Number(item.qtdRetrabalho) || 0);
-      });
-
-      const performanceSnapshot = calcPerformancePercent(
-        producaoTotalMetrosSnapshot,
-        producaoTotalKgSnapshot,
-        tempoRodandoSnapshot
-      );
-      const producaoTotalPecasSnapshot =
-        producaoBoasSnapshot + producaoRefugoRetrabalhoSnapshot;
-      const qualidadeSnapshot =
-        producaoTotalPecasSnapshot > 0
-          ? (producaoBoasSnapshot / producaoTotalPecasSnapshot) * 100
-          : 100;
-      const oeeSnapshot =
-        (disponibilidadeSnapshot / 100) *
-        (performanceSnapshot / 100) *
-        (qualidadeSnapshot / 100) *
-        100;
-
-      return {
-        oeeGlobal: oeeSnapshot,
-        disponibilidade: disponibilidadeSnapshot,
-        performance: performanceSnapshot,
-        qualidade: qualidadeSnapshot,
-        producaoTotalKg: producaoTotalKgSnapshot,
-      };
-    };
-
-    const paradasPorDia = new Map();
-    perdasBase.forEach((p) => {
-      const iso = getItemDateISO(p);
-      if (!ISO_DATE_RE.test(iso)) return;
-      paradasPorDia.set(iso, (paradasPorDia.get(iso) || 0) + getDuracaoMin(p));
-    });
-
-    const diasNoPeriodo = new Set([...prodDiasSet, ...paradasPorDia.keys()]).size;
-    const tempoTotalTurnoMin = diasNoPeriodo * (Number(turnoHoras) || 0) * 60;
-
-    const tempoParadoMin = perdasBase.reduce(
-      (acc, p) => acc + getDuracaoMin(p),
-      0
-    );
-
-    const tempoRodandoMin = Math.max(0, tempoTotalTurnoMin - tempoParadoMin);
-    const disponibilidade =
-      tempoTotalTurnoMin > 0
-        ? (tempoRodandoMin / tempoTotalTurnoMin) * 100
-        : 0;
-
-    const janelaDuracaoMap = new Map();
-    const janelaOcorrenciasMap = new Map();
-    perdasBase.forEach((p) => {
-      const cod = String(p.codMotivo || p.motivoCodigo || "").trim().toUpperCase();
-      if (cod === "PP006") return;
-      const ini = p.horaInicio || p.inicio || p.inicioNorm;
-      const rawHour = String(ini || "").split(":")[0];
-      const hour = Number(rawHour);
-      if (!Number.isFinite(hour) || hour < 0 || hour > 23) return;
-      const slot = `${String(hour).padStart(2, "0")}:00`;
-      const dur = getDuracaoMin(p);
-      janelaDuracaoMap.set(slot, (janelaDuracaoMap.get(slot) || 0) + dur);
-      janelaOcorrenciasMap.set(slot, (janelaOcorrenciasMap.get(slot) || 0) + 1);
-    });
-
-    const janelaCriticaData = Array.from({ length: 24 }, (_, hour) => {
-      const slot = `${String(hour).padStart(2, "0")}:00`;
-      return {
-        slot,
-        duracao: Number((janelaDuracaoMap.get(slot) || 0).toFixed(1)),
-        ocorrencias: janelaOcorrenciasMap.get(slot) || 0,
-      };
-    });
-    const janelaCriticaPrincipal = janelaCriticaData.reduce(
-      (max, item) => (item.duracao > max.duracao ? item : max),
-      { slot: "--", duracao: 0, ocorrencias: 0 }
-    );
-            
-    // --- CÃLCULO DE PRODUÃ‡ÃƒO ---
-    let producaoTotalPcs = 0;
-    let producaoTotalKg = 0;
-    let producaoTotalMetros = 0;
-    let producaoTotalRefugoRetrabalho = 0;
-    const dailyMap = {};
-
-    if (endDate >= startDate) {
-      for (
-        let dt = new Date(startDate);
-        dt <= endDate;
-        dt = new Date(dt.getTime() + MS_PER_DAY)
-      ) {
-        const iso = dt.toISOString().split("T")[0];
-        dailyMap[iso] = {
-          date: iso,
-          pieces: 0,
-          weightKg: 0,
-          meters: 0,
-          refugoRetrabalho: 0,
-          paradasMin: paradasPorDia.get(iso) || 0,
-          counted: diasContados.has(iso),
-          turnoMin,
-        };
-      }
-    }
-
-    prodFiltrada.forEach((item) => {
-      const iso = getItemDateISO(item);
-      const qtd = clampNonNegative(Number(item.qtd) || 0);
-      const prodInfo = getProdutoFromItem(item);
-      const compRegistro = Number(item.comp || item.compMetros || 0);
-      const compCatalogo = Number(prodInfo?.comp || 0);
-      const comp =
-        clampNonNegative(
-          prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
-        );
-
-      producaoTotalPcs += qtd;
-      producaoTotalMetros += qtd * comp;
-
-      // Usa peso jÃ¡ salvo no registro; se nÃ£o houver, calcula a partir do catÃ¡logo
-      let peso = clampNonNegative(Number(item.pesoTotal) || 0);
-      if (!peso) {
-        if (prodInfo) {
-          if (prodInfo.custom) {
-            const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
-            peso = qtd * comp * kgMetro;
-          } else {
-            peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
-          }
-        }
-      }
-
-      producaoTotalKg += peso;
-
-      const refugoRetrabalho =
-        clampNonNegative(Number(item.qtdRefugo) || 0) +
-        clampNonNegative(Number(item.qtdRetrabalho) || 0);
-      producaoTotalRefugoRetrabalho += refugoRetrabalho;
-
-      if (dailyMap[iso]) {
-        dailyMap[iso].pieces += qtd;
-        dailyMap[iso].weightKg += peso;
-        dailyMap[iso].meters += qtd * comp;
-        dailyMap[iso].refugoRetrabalho += refugoRetrabalho;
-      }
-    });
-
-    const dailyProductionData = Object.values(dailyMap)
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map((d) => ({
-        ...d,
-        label: formatDateBR(d.date).slice(0, 5),
-        disponibilidadeDia:
-          d.counted && d.turnoMin > 0
-            ? ((Math.max(0, d.turnoMin - d.paradasMin) / d.turnoMin) * 100)
-            : 0,
-        performanceDia:
-          d.counted && Math.max(0, d.turnoMin - d.paradasMin) > 0
-            ? (d.meters / (Math.max(0, d.turnoMin - d.paradasMin) * velocidadeMpm)) * 100
-            : 0,
-        qualidadeDia:
-          d.pieces + d.refugoRetrabalho > 0
-            ? (d.pieces / (d.pieces + d.refugoRetrabalho)) * 100
-            : 100,
-        weightKg: Number(d.weightKg.toFixed(1)),
-      }));
-
-    // --- PARETO (TOP 5) ---
-    const motivosMap = {};
-    const motivosLabelMap = {};
-    const perdasParaPareto = perdasBase;
-
-    const motivosRegistrosMap = {};
-    perdasParaPareto.forEach((p) => {
-      const key = getMotivoGroupKey(p);
-      const label = sanitizeMojibakeText(
-        p.descMotivo || p.descNorm || p.motivoCodigo || p.codMotivo || "Motivo não informado"
-      );
-      const dur = getDuracaoMin(p);
-      motivosMap[key] = (motivosMap[key] || 0) + dur;
-      if (!motivosLabelMap[key] || label.length > motivosLabelMap[key].length) {
-        motivosLabelMap[key] = label;
-      }
-      if (!motivosRegistrosMap[key]) motivosRegistrosMap[key] = [];
-      motivosRegistrosMap[key].push(p);
-    });
-
-    const paretoParadasData = Object.entries(motivosMap)
-      .map(([key, duracao]) => ({
-        motivo: motivosLabelMap[key] || "Motivo não informado",
-        duracao,
-        registros: motivosRegistrosMap[key] || [],
-      }))
-      .sort((a, b) => b.duracao - a.duracao)
-      .slice(0, 5);
-
-    // OEE
-    const diasPerformance = new Set([...prodDiasSet, ...paradasPorDia.keys()]);
-    const tempoTotalTurnoMinPerf = diasPerformance.size * turnoMin;
-    const tempoParadoMinPerf = Array.from(diasPerformance).reduce(
-      (acc, iso) => acc + (paradasPorDia.get(iso) || 0),
-      0
-    );
-    const tempoRodandoMinPerf = Math.max(0, tempoTotalTurnoMinPerf - tempoParadoMinPerf);
-    const performance = calcPerformancePercent(
-      producaoTotalMetros,
-      producaoTotalKg,
-      tempoRodandoMinPerf
-    );
-    const producaoTotalPecasComPerdas = producaoTotalPcs + producaoTotalRefugoRetrabalho;
-    const qualidade =
-      producaoTotalPecasComPerdas > 0
-        ? (producaoTotalPcs / producaoTotalPecasComPerdas) * 100
-        : 100;
-    const oeeGlobal =
-      (disponibilidade / 100) * (performance / 100) * (qualidade / 100) * 100;
-
-    const diasSpan = Math.max(
-      1,
-      Math.floor((endDate.getTime() - startDate.getTime()) / MS_PER_DAY) + 1
-    );
-    const prevEndDate = new Date(startDate.getTime() - MS_PER_DAY);
-    const prevStartDate = new Date(prevEndDate.getTime() - (diasSpan - 1) * MS_PER_DAY);
-    const prevStartISO = normalizeISODateInput(prevStartDate);
-    const prevEndISO = normalizeISODateInput(prevEndDate);
-    const previousSnapshot = summarizePeriod(prevStartISO, prevEndISO);
-
-    const totalParetoMin = paretoParadasData.reduce(
-      (acc, item) => acc + Number(item.duracao || 0),
-      0
-    );
-    const principalParada = paretoParadasData.length ? paretoParadasData[0] : null;
-    const coberturaParetoTop2 =
-      totalParetoMin > 0
-        ? ((Number(paretoParadasData[0]?.duracao || 0) +
-            Number(paretoParadasData[1]?.duracao || 0)) /
-            totalParetoMin) *
-          100
-        : 0;
-    const ganhoPotencialKg =
-      performance > 0
-        ? Math.max(0, ((40 / performance) - 1) * producaoTotalKg)
-        : 0;
-
-    return {
-      diasNoPeriodo,
-      oeeGlobal,
-      disponibilidade,
-      performance,
-      qualidade,
-      producaoTotalRefugoRetrabalho,
-      tempoTotalTurnoMin,
-      tempoParadoMin,
-      tempoRodandoMin,
-      producaoTotalPcs,
-      producaoTotalKg,
-      dailyProductionData,
-      paretoParadasData,
-      previousSnapshot,
-      principalParada,
-      coberturaParetoTop2,
-      ganhoPotencialKg,
-      janelaCriticaData,
-      janelaCriticaPrincipal,
-    };
-  }, [
+  } = useMemo(
+    () =>
+      computeOeeMetrics({
+        rangeStart,
+        rangeEnd,
+        dataInicioInd,
+        dataFimInd,
+        historicoProducaoReal,
+        historicoParadas,
+        capacidadeDiaria,
+        turnoHoras,
+        velocidadeMpm,
+        maquinaId,
+        maquinasDisponiveis,
+      }),
+    [
     rangeStart,
     rangeEnd,
     dataInicioInd,
@@ -1753,515 +2193,25 @@ export default function OeeDashboard({
   // --- GERAÇÃO DE APRESENTAÇÃO PPTX ---
   const gerarApresentacaoPPTX = async () => {
     const PptxGenJS = (await import("pptxgenjs")).default;
-    const prs = new PptxGenJS();
-
-    // lookup dicionário: código → descrição correta (acentuada)
-    const _dicMap = new Map(DICIONARIO_PARADAS.map((d) => [d.codigo.toUpperCase(), d.evento]));
-    const resolveMotivoDesc = (p) => {
-      const cod = String(p.codMotivo || p.motivoCodigo || "").trim().toUpperCase();
-      if (cod && _dicMap.has(cod)) return _dicMap.get(cod);
-      return sanitizeMojibakeText(p.descMotivo || p.descNorm || p.motivoCodigo || p.codMotivo || "Não informado");
-    };
-
-    prs.layout = "LAYOUT_WIDE"; // 33.87 × 19.05 cm  (16:9)
-    prs.title = "Análise de Paradas OEE";
-    prs.author = "OEE Analytics";
-
-    const startISO = normalizeISODateInput(rangeStart || dataInicioInd || todayISO());
-    const endISO   = normalizeISODateInput(rangeEnd   || dataFimInd   || todayISO());
-    const periodoLabel = `${formatDateBR(startISO)} até ${formatDateBR(endISO)}`;
-    const now = new Date();
-    const geradoEm = now.toLocaleDateString("pt-BR");
-
-    // ── Paleta ────────────────────────────────────────────────
-    const PAL = {
-      bg:       "F8F9FB",
-      dark:     "12131A",
-      ink:      "1E2028",
-      muted:    "6B7280",
-      faint:    "D1D5DB",
-      accent:   "4F46E5",   // indigo
-      accentLt: "EEF2FF",
-      danger:   "DC2626",
-      dangerLt: "FEE2E2",
-      warn:     "D97706",
-      warnLt:   "FEF3C7",
-      good:     "059669",
-      goodLt:   "D1FAE5",
-      white:    "FFFFFF",
-      card:     "FFFFFF",
-    };
-
-    // ── Helpers ────────────────────────────────────────────────
-    const hex = (c) => ({ color: c });
-    const bold = (c = PAL.ink) => ({ bold: true, color: c });
-    const fmtMin = (v) => `${Number(v).toFixed(0)} min`;
-    const fmtPct = (v) => `${Number(v).toFixed(1)}%`;
-
-    const addSectionLabel = (slide, text, x = 0.3, y = 0.18) => {
-      slide.addText(text.toUpperCase(), {
-        x, y, w: 4, h: 0.22,
-        fontSize: 7, bold: true, color: PAL.accent,
-        charSpacing: 2,
-      });
-    };
-
-    const addKpiBox = (slide, { x, y, w = 2.6, h = 1.4, label, value, sub, valueColor = PAL.ink, accentBar = PAL.accent }) => {
-      // card
-      slide.addShape(prs.ShapeType.rect, {
-        x, y, w, h,
-        fill: { color: PAL.card },
-        line: { color: PAL.faint, width: 0.5 },
-      });
-      // barra topo colorida
-      slide.addShape(prs.ShapeType.rect, {
-        x, y, w, h: 0.035,
-        fill: { color: accentBar },
-        line: { type: "none" },
-      });
-      // label
-      slide.addText(label.toUpperCase(), {
-        x: x + 0.16, y: y + 0.12, w: w - 0.32, h: 0.22,
-        fontSize: 7.5, bold: true, color: PAL.muted, charSpacing: 1.5,
-      });
-      // value
-      slide.addText(value, {
-        x: x + 0.16, y: y + 0.38, w: w - 0.32, h: 0.6,
-        fontSize: 28, bold: true, color: valueColor,
-        autoFit: true,
-      });
-      // sub
-      if (sub) {
-        slide.addText(sub, {
-          x: x + 0.16, y: y + 1.08, w: w - 0.32, h: 0.22,
-          fontSize: 8, color: PAL.muted,
-        });
-      }
-    };
-
-    const addHRule = (slide, y, x = 0.3, w = 12.84, color = PAL.faint) => {
-      slide.addShape(prs.ShapeType.line, {
-        x, y, w, h: 0, line: { color, width: 0.5 },
-      });
-    };
-
-    // ── Dados de paradas ──────────────────────────────────────
-    const startDate = new Date(`${startISO}T00:00:00`);
-    const endDate   = new Date(`${endISO}T00:00:00`);
-
-    const getDurMin = (p) => {
-      const direto = Number(p.duracaoMinutos ?? p.duracao);
-      if (Number.isFinite(direto) && direto > 0) return direto;
-      const toMin = (hhmm) => {
-        if (!hhmm || !String(hhmm).includes(":")) return 0;
-        const [h, m] = String(hhmm).split(":").map(Number);
-        return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
-      };
-      const diff = toMin(p.horaFim || p.fim) - toMin(p.horaInicio || p.inicio);
-      return diff > 0 ? diff : 0;
-    };
-
-    // Chaves de máquinas inativas no catálogo — excluídas do PPTX
-    const maquinasInativasKeys = new Set(
-      CATALOGO_MAQUINAS.filter((m) => !m.ativo).map((m) =>
-        normalizeMachineToken(String(m.maquinaId || m.nomeExibicao || ""))
-      )
-    );
-
-    const paradasValidas = (Array.isArray(historicoParadas) ? historicoParadas : []).filter((p) => {
-      const iso = normalizeISODateInput(p.data || p.date || p.dataProducao || p.createdAt || "");
-      if (!ISO_DATE_RE.test(iso)) return false;
-      // Comparação como string ISO é segura e não depende de Date válido
-      if (iso < startISO || iso > endISO) return false;
-      if (!ORIGENS_PARADAS_CSV.has(String(p.origem || "").toUpperCase())) return false;
-      if (String(p.codMotivo || p.motivoCodigo || "").toUpperCase() === "TU001") return false;
-      // Exclui máquinas inativas no catálogo
-      const maqKey = normalizeMachineToken(String(p.maquinaId || p.maquinaNorm || p.maquina || ""));
-      return !maquinasInativasKeys.has(maqKey);
+    const resultado = await montarApresentacaoOee({
+      PptxGenJS,
+      rangeStart,
+      rangeEnd,
+      dataInicioInd,
+      dataFimInd,
+      historicoProducaoReal,
+      historicoParadas,
+      capacidadeDiaria,
+      turnoHoras,
+      velocidadeMpm,
+      maquinaId,
+      maquinasDisponiveis,
     });
-
-
-    // Apenas máquinas que têm paradas reais no CSV
-    const maquinasPresentesSet = new Set();
-    paradasValidas.forEach((p) => {
-      const maqKey = String(p.maquinaId || p.maquinaNorm || p.maquina || "Não informada").trim() || "Não informada";
-      maquinasPresentesSet.add(maqKey);
-    });
-    const maquinasPresentes = Array.from(maquinasPresentesSet);
-
-    // mapeia máquinas (todas que aparecem nos dados)
-    const maqMap = new Map();
-    maquinasPresentes.forEach((maqKey) => {
-      const maqNome = maquinasDisponiveis.find(
-        (m) => m.id === maqKey || normalizeMachineToken(m.nomeExibicao) === normalizeMachineToken(maqKey)
-      )?.nomeExibicao || maqKey;
-      maqMap.set(maqNome, []);
-    });
-    paradasValidas.forEach((p) => {
-      const maqKey = String(p.maquinaId || p.maquinaNorm || p.maquina || "Não informada").trim() || "Não informada";
-      const maqNome = maquinasDisponiveis.find(
-        (m) => m.id === maqKey || normalizeMachineToken(m.nomeExibicao) === normalizeMachineToken(maqKey)
-      )?.nomeExibicao || maqKey;
-      if (!maqMap.has(maqNome)) maqMap.set(maqNome, []);
-      maqMap.get(maqNome).push(p);
-    });
-
-    const maquinasOrdenadas = Array.from(maqMap.entries()).map(([nome, paradas]) => {
-      const duracoes = paradas.map(getDurMin).filter((v) => v > 0);
-      const total = duracoes.reduce((a, b) => a + b, 0);
-      const media = duracoes.length ? total / duracoes.length : 0;
-      const maxVal = duracoes.length ? Math.max(...duracoes) : 0;
-      const minVal = duracoes.length ? Math.min(...duracoes) : 0;
-      const porTipo = new Map();
-      paradas.forEach((p) => {
-        const desc = resolveMotivoDesc(p);
-        const dur = getDurMin(p);
-        if (!porTipo.has(desc)) porTipo.set(desc, { total: 0, qtd: 0, max: 0 });
-        const t = porTipo.get(desc);
-        t.total += dur; t.qtd += 1;
-        if (dur > t.max) t.max = dur;
-      });
-      const mediaPorTipo = Array.from(porTipo.entries())
-        .map(([tipo, s]) => ({ tipo, qtd: s.qtd, total: s.total, media: s.qtd ? s.total / s.qtd : 0, max: s.max }))
-        .sort((a, b) => b.total - a.total);
-      return { nome, paradas, total, media, maxVal, minVal, qtd: paradas.length, mediaPorTipo, duracoes };
-    }).sort((a, b) => b.total - a.total);
-
-    // Agrega motivos globais (pareto geral)
-    const motivoGlobalMap = new Map();
-    paradasValidas.forEach((p) => {
-      const desc = resolveMotivoDesc(p);
-      const dur = getDurMin(p);
-      if (!motivoGlobalMap.has(desc)) motivoGlobalMap.set(desc, { total: 0, qtd: 0 });
-      motivoGlobalMap.get(desc).total += dur;
-      motivoGlobalMap.get(desc).qtd += 1;
-    });
-    const paretoGlobal = Array.from(motivoGlobalMap.entries())
-      .map(([motivo, s]) => ({ motivo, ...s, media: s.qtd ? s.total / s.qtd : 0 }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 8);
-
-    const totalParadoGeral = maquinasOrdenadas.reduce((a, b) => a + b.total, 0);
-    const totalOcorrencias = maquinasOrdenadas.reduce((a, b) => a + b.qtd, 0);
-    const maquinaCritica = maquinasOrdenadas[0];
-    const motivoCritico = paretoGlobal[0];
-    const dispPct = disponibilidade;
-    const perdaDisp = 100 - dispPct;
-    const tempoRecuperavel = paradasValidas
-      .map(getDurMin)
-      .filter((v) => v > 0)
-      .reduce((a, b) => a + b, 0);
-
-    // ═══════════════════════════════════════════════════════════
-    // SLIDE 1 — EXECUTIVE SUMMARY (KPIs + insight crítico)
-    // ═══════════════════════════════════════════════════════════
-    {
-      const sl = prs.addSlide();
-      sl.background = { color: PAL.bg };
-
-      // header
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.75, fill: { color: PAL.dark }, line: { type: "none" } });
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.08, h: 0.75, fill: { color: PAL.accent }, line: { type: "none" } });
-      sl.addText("RESUMO EXECUTIVO", { x: 0.22, y: 0, w: 6, h: 0.75, fontSize: 13, bold: true, color: PAL.white, valign: "middle" });
-      sl.addText(periodoLabel, { x: 7, y: 0, w: 6.0, h: 0.75, fontSize: 11, color: "94A3B8", align: "right", valign: "middle" });
-
-      // KPI cards row
-      const kpiData = [
-        { label: "Disponibilidade", value: fmtPct(disponibilidade), sub: `Meta 85% · Desvio ${(disponibilidade - 85).toFixed(1)} p.p.`, valueColor: disponibilidade >= 85 ? PAL.good : PAL.danger, accentBar: disponibilidade >= 85 ? PAL.good : PAL.danger },
-        { label: "Performance",     value: fmtPct(performance),     sub: `Meta 75% · Base ${velocidadeMpm} m/min`,                   valueColor: performance >= 75    ? PAL.good : PAL.warn,   accentBar: performance >= 75    ? PAL.good : PAL.warn   },
-        { label: "OEE Global",      value: fmtPct(oeeGlobal),       sub: `Meta 70% · Desvio ${(oeeGlobal - 70).toFixed(1)} p.p.`,    valueColor: oeeGlobal >= 70      ? PAL.good : PAL.danger, accentBar: oeeGlobal >= 70      ? PAL.good : PAL.danger },
-        { label: "Qualidade",       value: fmtPct(qualidade),       sub: `Meta 99% · Desvio ${(qualidade - 99).toFixed(1)} p.p.`,     valueColor: qualidade >= 99      ? PAL.good : PAL.warn,   accentBar: qualidade >= 99      ? PAL.good : PAL.warn   },
-      ];
-      kpiData.forEach((k, i) => {
-        addKpiBox(sl, { x: 0.3 + i * 3.2, y: 0.95, w: 3.0, h: 1.5, ...k });
-      });
-
-      // linha divider
-      addHRule(sl, 2.62);
-
-      // destaque vermelho — insight crítico
-      sl.addShape(prs.ShapeType.rect, {
-        x: 0.3, y: 2.75, w: 12.73, h: 1.55,
-        fill: { color: PAL.dangerLt },
-        line: { color: PAL.danger, width: 0.8 },
-      });
-      sl.addShape(prs.ShapeType.rect, { x: 0.3, y: 2.75, w: 0.07, h: 1.55, fill: { color: PAL.danger }, line: { type: "none" } });
-      sl.addText("⚠  PONTO CRÍTICO", {
-        x: 0.5, y: 2.82, w: 5, h: 0.28,
-        fontSize: 9, bold: true, color: PAL.danger, charSpacing: 1.5,
-      });
-      const maqCritNome = maquinaCritica?.nome || "—";
-      const maqCritTotal = maquinaCritica ? fmtMin(maquinaCritica.total) : "—";
-      const maqCritPct = tempoTotalTurnoMin > 0 ? ((maquinaCritica?.total || 0) / tempoTotalTurnoMin * 100).toFixed(1) : "0";
-      sl.addText(`${maqCritNome} concentrou ${maqCritTotal} parados (${maqCritPct}% do turno total) no período — o principal driver de perda de disponibilidade.`, {
-        x: 0.5, y: 3.14, w: 12.3, h: 0.5,
-        fontSize: 12, color: PAL.ink,
-      });
-      sl.addText(`Motivo dominante: "${motivoCritico?.motivo || "—"}" · ${fmtMin(motivoCritico?.total || 0)} acumulados · média ${(motivoCritico?.media || 0).toFixed(1)} min/ocorrência`, {
-        x: 0.5, y: 3.64, w: 12.3, h: 0.3,
-        fontSize: 10, color: PAL.muted, italic: true,
-      });
-
-      // métricas resumo
-      const resumos = [
-        { label: "Tempo total parado", value: fmtMin(tempoParadoMin), color: PAL.danger },
-        { label: "Total de ocorrências", value: String(totalOcorrencias), color: PAL.warn },
-        { label: "Máquinas afetadas", value: String(maquinasOrdenadas.length), color: PAL.accent },
-        { label: "Dias analisados", value: String(diasNoPeriodo), color: PAL.ink },
-      ];
-      resumos.forEach((r, i) => {
-        const rx = 0.3 + i * 3.2;
-        sl.addShape(prs.ShapeType.rect, { x: rx, y: 4.52, w: 3.0, h: 1.05, fill: { color: PAL.white }, line: { color: PAL.faint, width: 0.5 } });
-        sl.addText(r.label.toUpperCase(), { x: rx + 0.14, y: 4.6, w: 2.7, h: 0.24, fontSize: 7.5, bold: true, color: PAL.muted, charSpacing: 1 });
-        sl.addText(r.value, { x: rx + 0.14, y: 4.84, w: 2.7, h: 0.6, fontSize: 26, bold: true, color: r.color, autoFit: true });
-      });
-
-      // rodapé
-      sl.addText(`OEE Analytics  ·  ${periodoLabel}  ·  ${geradoEm}`, { x: 0.3, y: 7.22, w: 12.73, h: 0.22, fontSize: 7.5, color: PAL.faint, align: "center" });
+    if (!resultado) {
+      window.alert("Nenhuma máquina com produção ou parada no período selecionado.");
+      return;
     }
-
-    // ═══════════════════════════════════════════════════════════
-    // SLIDE 3 — PARETO GLOBAL (gráfico de barras horizontais)
-    // ═══════════════════════════════════════════════════════════
-    {
-      const sl = prs.addSlide();
-      sl.background = { color: PAL.bg };
-
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.75, fill: { color: PAL.dark }, line: { type: "none" } });
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.08, h: 0.75, fill: { color: PAL.accent }, line: { type: "none" } });
-      sl.addText("PARETO DE PARADAS — VISÃO GERAL", { x: 0.22, y: 0, w: 9, h: 0.75, fontSize: 13, bold: true, color: PAL.white, valign: "middle" });
-      sl.addText("Top 8 motivos · tempo acumulado", { x: 8.5, y: 0, w: 4.6, h: 0.75, fontSize: 10, color: "94A3B8", align: "right", valign: "middle" });
-
-      const maxBar = paretoGlobal[0]?.total || 1;
-      const barAreaW = 8.5;
-      const rowH = 0.62;
-      const startY = 0.95;
-
-      paretoGlobal.forEach((item, i) => {
-        const ry = startY + i * rowH;
-        const bw = Math.max(0.15, (item.total / maxBar) * barAreaW);
-        const barColor = i === 0 ? PAL.danger : i <= 2 ? PAL.warn : PAL.accent;
-
-        // fundo da linha
-        if (i % 2 === 0) {
-          sl.addShape(prs.ShapeType.rect, { x: 0.3, y: ry, w: 12.73, h: rowH, fill: { color: "F1F3F7" }, line: { type: "none" } });
-        }
-
-        // barra
-        sl.addShape(prs.ShapeType.rect, {
-          x: 3.8, y: ry + 0.1, w: bw, h: rowH - 0.2,
-          fill: { color: barColor },
-          line: { type: "none" },
-        });
-
-        // label motivo
-        const mLabel = item.motivo.length > 36 ? item.motivo.slice(0, 34) + "…" : item.motivo;
-        sl.addText(mLabel, {
-          x: 0.35, y: ry + 0.1, w: 3.4, h: rowH - 0.2,
-          fontSize: 9, color: PAL.ink, valign: "middle",
-        });
-
-        // valores direita
-        sl.addText(`${fmtMin(item.total)}`, {
-          x: 3.8 + bw + 0.1, y: ry + 0.08, w: 1.5, h: rowH - 0.16,
-          fontSize: 10, bold: true, color: barColor, valign: "middle",
-        });
-        sl.addText(`${item.qtd}×  ·  média ${item.media.toFixed(1)} min`, {
-          x: 3.8 + bw + 0.1, y: ry + 0.32, w: 4.0, h: 0.22,
-          fontSize: 8, color: PAL.muted,
-        });
-      });
-
-      // insight box direita
-      const top2pct = paretoGlobal.length >= 2
-        ? (((paretoGlobal[0]?.total || 0) + (paretoGlobal[1]?.total || 0)) / (totalParadoGeral || 1) * 100).toFixed(0)
-        : "—";
-      sl.addShape(prs.ShapeType.rect, { x: 9.8, y: 1.1, w: 3.2, h: 5.5, fill: { color: PAL.accentLt }, line: { color: PAL.accent, width: 0.8 } });
-      sl.addText("INSIGHT", { x: 9.95, y: 1.22, w: 2.9, h: 0.28, fontSize: 8, bold: true, color: PAL.accent, charSpacing: 2 });
-      addHRule(sl, 1.55, 9.95, 2.85, PAL.accent);
-      sl.addText(
-        `Os 2 principais motivos representam ${top2pct}% de todo o tempo parado.\n\nFocar ações corretivas nestes pontos pode recuperar a maior parte da disponibilidade perdida.`,
-        { x: 9.95, y: 1.65, w: 2.9, h: 2.2, fontSize: 10, color: PAL.ink, lineSpacingMultiple: 1.4 }
-      );
-      sl.addText(`Tempo total\nparado`, { x: 9.95, y: 4.0, w: 2.9, h: 0.45, fontSize: 9, bold: true, color: PAL.muted, charSpacing: 1 });
-      sl.addText(fmtMin(totalParadoGeral), { x: 9.95, y: 4.45, w: 2.9, h: 0.55, fontSize: 26, bold: true, color: PAL.danger });
-      sl.addText(`em ${totalOcorrencias} ocorrências`, { x: 9.95, y: 5.05, w: 2.9, h: 0.3, fontSize: 9, color: PAL.muted });
-
-      sl.addText(`OEE Analytics  ·  ${periodoLabel}  ·  ${geradoEm}`, { x: 0.3, y: 7.22, w: 12.73, h: 0.22, fontSize: 7.5, color: PAL.faint, align: "center" });
-    }
-
-    // ═══════════════════════════════════════════════════════════
-    // SLIDE 4 — RANKING POR MÁQUINA
-    // ═══════════════════════════════════════════════════════════
-    {
-      const sl = prs.addSlide();
-      sl.background = { color: PAL.bg };
-
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.75, fill: { color: PAL.dark }, line: { type: "none" } });
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.08, h: 0.75, fill: { color: PAL.danger }, line: { type: "none" } });
-      sl.addText("RANKING DE PARADAS POR MÁQUINA", { x: 0.22, y: 0, w: 9, h: 0.75, fontSize: 13, bold: true, color: PAL.white, valign: "middle" });
-      sl.addText("Ordenado por tempo total parado", { x: 8.5, y: 0, w: 4.6, h: 0.75, fontSize: 10, color: "94A3B8", align: "right", valign: "middle" });
-
-      // cabeçalho tabela
-      const cols = [
-        { label: "#",          x: 0.30, w: 0.35 },
-        { label: "MÁQUINA",   x: 0.70, w: 4.10 },
-        { label: "TOTAL",     x: 4.85, w: 1.80 },
-        { label: "OCORR.",    x: 6.70, w: 1.30 },
-        { label: "MÉDIA",     x: 8.05, w: 1.70 },
-        { label: "MAIOR",     x: 9.80, w: 1.70 },
-        { label: "% TURNO",   x: 11.55, w: 1.50 },
-      ];
-
-      sl.addShape(prs.ShapeType.rect, { x: 0.3, y: 0.85, w: 12.73, h: 0.38, fill: { color: PAL.ink }, line: { type: "none" } });
-      cols.forEach((c) => {
-        sl.addText(c.label, { x: c.x, y: 0.85, w: c.w, h: 0.38, fontSize: 8, bold: true, color: PAL.white, align: "center", valign: "middle" });
-      });
-
-      const maxTotal = maquinasOrdenadas[0]?.total || 1;
-      maquinasOrdenadas.slice(0, 9).forEach((m, i) => {
-        const ry = 1.28 + i * 0.56;
-        const bgFill = i === 0 ? PAL.dangerLt : i % 2 === 0 ? "F7F8FA" : PAL.white;
-        sl.addShape(prs.ShapeType.rect, { x: 0.3, y: ry, w: 12.73, h: 0.56, fill: { color: bgFill }, line: { type: "none" } });
-
-        // mini barra de proporção
-        const barPct = m.total / maxTotal;
-        sl.addShape(prs.ShapeType.rect, { x: 0.3, y: ry + 0.44, w: 12.73 * barPct, h: 0.06, fill: { color: i === 0 ? PAL.danger : PAL.accent }, line: { type: "none" } });
-
-        const pctTurno = tempoTotalTurnoMin > 0 ? (m.total / tempoTotalTurnoMin * 100).toFixed(1) + "%" : "—";
-        const vals = [
-          { v: `${i + 1}°`, cx: cols[0].x, cw: cols[0].w, bold: true, color: i === 0 ? PAL.danger : PAL.muted },
-          { v: m.nome.length > 30 ? m.nome.slice(0, 28) + "…" : m.nome, cx: cols[1].x, cw: cols[1].w, bold: i === 0, color: PAL.ink },
-          { v: fmtMin(m.total), cx: cols[2].x, cw: cols[2].w, bold: true, color: i === 0 ? PAL.danger : PAL.warn },
-          { v: String(m.qtd), cx: cols[3].x, cw: cols[3].w, bold: false, color: PAL.ink },
-          { v: `${m.media.toFixed(1)} min`, cx: cols[4].x, cw: cols[4].w, bold: false, color: PAL.muted },
-          { v: `${m.maxVal.toFixed(0)} min`, cx: cols[5].x, cw: cols[5].w, bold: false, color: PAL.danger },
-          { v: pctTurno, cx: cols[6].x, cw: cols[6].w, bold: i === 0, color: i === 0 ? PAL.danger : PAL.ink },
-        ];
-        vals.forEach(({ v, cx, cw, bold: b, color }) => {
-          sl.addText(v, { x: cx, y: ry + 0.06, w: cw, h: 0.38, fontSize: 9.5, bold: b, color, align: "center", valign: "middle" });
-        });
-      });
-
-      sl.addText(`OEE Analytics  ·  ${periodoLabel}  ·  ${geradoEm}`, { x: 0.3, y: 7.22, w: 12.73, h: 0.22, fontSize: 7.5, color: PAL.faint, align: "center" });
-    }
-
-    // ═══════════════════════════════════════════════════════════
-    // SLIDES 5..N — UMA MÁQUINA POR SLIDE (top 6)
-    // ═══════════════════════════════════════════════════════════
-    maquinasOrdenadas.slice(0, 6).forEach((maqData, mi) => {
-      const sl = prs.addSlide();
-      sl.background = { color: PAL.bg };
-
-      const accentColor = mi === 0 ? PAL.danger : PAL.accent;
-
-      // header
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.75, fill: { color: PAL.dark }, line: { type: "none" } });
-      sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.08, h: 0.75, fill: { color: accentColor }, line: { type: "none" } });
-      const headerLabel = maqData.nome.length > 55 ? maqData.nome.slice(0, 53) + "…" : maqData.nome;
-      sl.addText(headerLabel, { x: 0.22, y: 0, w: 9.5, h: 0.75, fontSize: 13, bold: true, color: PAL.white, valign: "middle" });
-      sl.addText(`${maqData.qtd} ocorr.  ·  ${fmtMin(maqData.total)} parados`, { x: 8.5, y: 0, w: 4.6, h: 0.75, fontSize: 10, color: "94A3B8", align: "right", valign: "middle" });
-
-      // KPIs da máquina
-      const pctTurno = tempoTotalTurnoMin > 0 ? (maqData.total / tempoTotalTurnoMin * 100).toFixed(1) : "0";
-      const maqKpis = [
-        { label: "Total parado",    value: fmtMin(maqData.total),          sub: `${pctTurno}% do turno total`,          valueColor: PAL.danger,  accentBar: PAL.danger  },
-        { label: "Média / evento",  value: `${maqData.media.toFixed(1)} min`, sub: "por ocorrência",                     valueColor: PAL.warn,    accentBar: PAL.warn    },
-        { label: "Maior parada",    value: fmtMin(maqData.maxVal),          sub: "evento individual",                    valueColor: PAL.danger,  accentBar: PAL.danger  },
-        { label: "Ocorrências",     value: String(maqData.qtd),             sub: "no período",                           valueColor: PAL.accent,  accentBar: PAL.accent  },
-      ];
-      maqKpis.forEach((k, i) => {
-        addKpiBox(sl, { x: 0.3 + i * 3.2, y: 0.9, w: 3.0, h: 1.4, ...k });
-      });
-
-      addHRule(sl, 2.45);
-
-      // ── ESQUERDA: top motivos (barras)
-      sl.addText("TOP MOTIVOS DE PARADA", { x: 0.3, y: 2.55, w: 6.5, h: 0.28, fontSize: 8.5, bold: true, color: PAL.muted, charSpacing: 1.5 });
-
-      const topMotivos = maqData.mediaPorTipo.slice(0, 5);
-      const maxMot = topMotivos[0]?.total || 1;
-      topMotivos.forEach((t, ti) => {
-        const ry = 2.95 + ti * 0.66;
-        const bw = Math.max(0.1, (t.total / maxMot) * 5.6);
-        const bc = ti === 0 ? PAL.danger : ti === 1 ? PAL.warn : PAL.accent;
-
-        // nome
-        const tLabel = t.tipo.length > 38 ? t.tipo.slice(0, 36) + "…" : t.tipo;
-        sl.addText(tLabel, { x: 0.35, y: ry, w: 5.9, h: 0.26, fontSize: 8.5, color: PAL.ink });
-        // barra
-        sl.addShape(prs.ShapeType.rect, { x: 0.35, y: ry + 0.28, w: bw, h: 0.22, fill: { color: bc }, line: { type: "none" } });
-        // valores
-        sl.addText(`${fmtMin(t.total)}  ·  ${t.qtd}×  ·  média ${t.media.toFixed(1)} min`, {
-          x: 0.35 + bw + 0.12, y: ry + 0.28, w: 5.9 - bw - 0.12, h: 0.22,
-          fontSize: 8, color: PAL.muted, valign: "middle",
-        });
-      });
-
-      // ── DIREITA: tabela top eventos (maiores)
-      sl.addText("MAIORES EVENTOS", { x: 6.95, y: 2.55, w: 5.8, h: 0.28, fontSize: 8.5, bold: true, color: PAL.muted, charSpacing: 1.5 });
-
-      // cabeçalho tabela eventos
-      sl.addShape(prs.ShapeType.rect, { x: 6.95, y: 2.87, w: 6.05, h: 0.3, fill: { color: PAL.ink }, line: { type: "none" } });
-      ["DATA", "INÍCIO", "FIM", "DURAÇÃO", "MOTIVO"].forEach((lbl, ci) => {
-        const cx = [6.95, 7.72, 8.38, 9.04, 9.82][ci];
-        const cw = [0.72, 0.62, 0.62, 0.72, 3.18][ci];
-        sl.addText(lbl, { x: cx, y: 2.87, w: cw, h: 0.3, fontSize: 7, bold: true, color: PAL.white, align: "center", valign: "middle" });
-      });
-
-      const topEvts = [...maqData.paradas]
-        .sort((a, b) => getDurMin(b) - getDurMin(a))
-        .slice(0, 7);
-
-      topEvts.forEach((p, ei) => {
-        const ery = 3.2 + ei * 0.48;
-        const iso = normalizeISODateInput(p.data || p.date || "");
-        const dataFmt = ISO_DATE_RE.test(iso) ? iso.split("-").reverse().join("/") : "-";
-        const ini = p.horaInicio || p.inicio || "-";
-        const fim = p.horaFim || p.fim || "-";
-        const dur = getDurMin(p);
-        const motivo = resolveMotivoDesc(p);
-        const isAcima = dur > maqData.media * 1.5;
-
-        if (isAcima) {
-          sl.addShape(prs.ShapeType.rect, { x: 6.95, y: ery, w: 6.05, h: 0.48, fill: { color: PAL.dangerLt }, line: { type: "none" } });
-        } else if (ei % 2 === 0) {
-          sl.addShape(prs.ShapeType.rect, { x: 6.95, y: ery, w: 6.05, h: 0.48, fill: { color: "F7F8FA" }, line: { type: "none" } });
-        }
-
-        const cells = [
-          { v: dataFmt,                                    cx: 6.95, cw: 0.72 },
-          { v: ini,                                        cx: 7.72, cw: 0.62 },
-          { v: fim,                                        cx: 8.38, cw: 0.62 },
-          { v: fmtMin(dur),                               cx: 9.04, cw: 0.72 },
-          { v: motivo.length > 28 ? motivo.slice(0, 26) + "…" : motivo, cx: 9.82, cw: 3.18 },
-        ];
-        cells.forEach(({ v, cx, cw }, ci) => {
-          sl.addText(v, {
-            x: cx, y: ery + 0.06, w: cw, h: 0.38,
-            fontSize: 8.5, color: (ci === 3 && isAcima) ? PAL.danger : PAL.ink,
-            bold: ci === 3 && isAcima,
-            align: ci < 4 ? "center" : "left", valign: "middle",
-          });
-        });
-      });
-
-      // insight desta máquina
-      const motivoDominante = maqData.mediaPorTipo[0];
-      if (motivoDominante) {
-        const dominPct = (motivoDominante.total / (maqData.total || 1) * 100).toFixed(0);
-        sl.addShape(prs.ShapeType.rect, { x: 0.3, y: 6.75, w: 12.73, h: 0.44, fill: { color: PAL.accentLt }, line: { type: "none" } });
-        sl.addText(
-          `💡  "${motivoDominante.tipo}" responde por ${dominPct}% do tempo parado desta máquina (${fmtMin(motivoDominante.total)} · ${motivoDominante.qtd} ocorrências · média ${motivoDominante.media.toFixed(1)} min).`,
-          { x: 0.45, y: 6.75, w: 12.43, h: 0.44, fontSize: 9.5, color: PAL.accent, valign: "middle" }
-        );
-      }
-
-      sl.addText(`OEE Analytics  ·  ${periodoLabel}  ·  ${geradoEm}`, { x: 0.3, y: 7.22, w: 12.73, h: 0.22, fontSize: 7.5, color: PAL.faint, align: "center" });
-    });
-
-    const nomeArq = `apresentacao-oee-${startISO}-${endISO}.pptx`;
-    await prs.writeFile({ fileName: nomeArq });
+    await resultado.prs.writeFile({ fileName: resultado.fileName });
   };
 
   // --- LABEL CUSTOMIZADO (BARRAS) ---
