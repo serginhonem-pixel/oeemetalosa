@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$AccessPath = "C:\DadosVBA\BDMETALOSA.accdb",
   [string]$OutDir = "data-import"
 )
@@ -98,6 +98,11 @@ try {
     }
     $comp = [string](Get-RowValueFast $r $prodColMap @("COMP", "COMPRIMENTO", "COMP_METROS", "METROS"))
     $pesoTotal = [string](Get-RowValueFast $r $prodColMap @("PESO_TOTAL", "PESOTOTAL", "PESO", "KG"))
+    # Layout Producao (ordinal): 1 Turno, 2 Setor, 3 Operacao, 10 Responsavel
+    $turnoProd = [string](Get-RowValueFast $r $prodColMap @("TURNO") $r[1])
+    $setorProd = [string](Get-RowValueFast $r $prodColMap @("SETOR") $r[2])
+    $operProd = [string](Get-RowValueFast $r $prodColMap @("OPERACAO") $r[3])
+    $respProd = [string](Get-RowValueFast $r $prodColMap @("RESPONSAVEL") $r[10])
 
     # Qualidade: refugo e retrabalho, direto da tabela Producao (QtdRef / QtdRet)
     $qtdRef = 0
@@ -126,6 +131,10 @@ try {
       DESTINO   = if ([string]::IsNullOrWhiteSpace($destino)) { "Estoque" } else { $destino.Trim() }
       COMP      = if ([string]::IsNullOrWhiteSpace($comp)) { "" } else { $comp.Trim() }
       PESO_TOTAL = if ([string]::IsNullOrWhiteSpace($pesoTotal)) { "" } else { $pesoTotal.Trim() }
+      SETOR      = $setorProd.Trim()
+      TURNO      = $turnoProd.Trim()
+      OPERACAO   = $operProd.Trim()
+      RESPONSAVEL = $respProd.Trim()
     })
   }
 
@@ -154,6 +163,11 @@ try {
     $categoria = [string](Get-RowValueFast $r $parColMap @("GRUPO", "CATEGORIA", "TIPO") $r[2])
     $maq = [string](Get-RowValueFast $r $parColMap @("MAQUINA", "EQUIPAMENTO", "NOME_MAQUINA") $r[3])
     $obs = [string](Get-RowValueFast $r $parColMap @("OBS", "OBSERVACAO", "COMENTARIOS") $r[12])
+    # 4 Setor, 5 Operacao, 6 Turno, 11 Responsavel
+    $setor = [string](Get-RowValueFast $r $parColMap @("SETOR") $r[4])
+    $oper = [string](Get-RowValueFast $r $parColMap @("OPERACAO") $r[5])
+    $turno = [string](Get-RowValueFast $r $parColMap @("TURNO") $r[6])
+    $resp = [string](Get-RowValueFast $r $parColMap @("RESPONSAVEL") $r[11])
 
     if (
       [string]::IsNullOrWhiteSpace($dataIso) -or
@@ -173,6 +187,10 @@ try {
       DESC       = if ([string]::IsNullOrWhiteSpace($desc)) { "" } else { $desc.Trim() }
       GRUPO      = if ([string]::IsNullOrWhiteSpace($categoria)) { "" } else { $categoria.Trim() }
       OBS        = if ([string]::IsNullOrWhiteSpace($obs)) { "" } else { $obs.Trim() }
+      SETOR      = $setor.Trim()
+      TURNO      = $turno.Trim()
+      OPERACAO   = $oper.Trim()
+      RESPONSAVEL = $resp.Trim()
     })
   }
 

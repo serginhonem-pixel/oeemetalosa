@@ -33,6 +33,21 @@ import {
 import { CATALOGO_PRODUTOS } from "../data/catalogoProdutos";
 import { CATALOGO_MAQUINAS } from "../data/catalogoMaquinas";
 import { DICIONARIO_PARADAS } from "../data/dicionarioParadas";
+import { computeOeeMetrics, montarEstrutura, categoriaApontamento, CATEGORIAS } from "../utils/oeeMetrics";
+import {
+  Painel,
+  Segmentado,
+  FaixaIndicadores,
+  Tendencia,
+  RankingSetores,
+  ComposicaoTempo,
+  MotivosPerda,
+  ProducaoDiaria,
+  JanelaHoraria,
+  AlertasDados,
+} from "./oee/OeeBlocos";
+import { horas } from "./oee/formato";
+import { montarApresentacaoOee } from "../utils/apresentacaoOee";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_VELOCIDADE_M_POR_MIN = 25;
@@ -98,19 +113,6 @@ const normalizeMachineToken = (value) =>
     .replace(/[^a-zA-Z0-9]+/g, "")
     .toUpperCase();
 
-const normalizeProductCode = (value) =>
-  String(value || "")
-    .trim()
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .toUpperCase();
-
-const normalizeTextToken = (value) =>
-  String(value || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toUpperCase();
 
 // ---------- HELPERS ----------
 
@@ -121,30 +123,6 @@ const formatDateBR = (iso) => {
   const [y, m, d] = normalized.split("-");
   if (!y || !m || !d) return iso;
   return `${d}/${m}/${y}`;
-};
-
-const clampPercent = (v) => {
-  if (!Number.isFinite(v)) return 0;
-  return Math.max(0, Math.min(100, v));
-};
-
-const clampNonNegative = (value) => {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, value);
-};
-
-const formatDelta = (value) => {
-  if (!Number.isFinite(value)) return "--";
-  const prefix = value > 0 ? "+" : "";
-  return `${prefix}${value.toFixed(1)} p.p.`;
-};
-
-const formatTrend = (value) => {
-  if (!Number.isFinite(value)) return "sem base anterior";
-  if (Math.abs(value) < 0.1) return "estável vs período anterior";
-  return value > 0
-    ? `subiu ${value.toFixed(1)} p.p. vs período anterior`
-    : `caiu ${Math.abs(value).toFixed(1)} p.p. vs período anterior`;
 };
 
 const sanitizeMojibakeText = (value) => {
@@ -179,1138 +157,8 @@ const sanitizeMojibakeText = (value) => {
   return fixed.replace(/\s+/g, " ").trim();
 };
 
-const getMotivoGroupKey = (parada) => {
-  const code = String(
-    parada?.motivoCodigo || parada?.codMotivo || parada?.motivoNorm || parada?.motivo || ""
-  )
-    .trim()
-    .toUpperCase();
-
-  if (code) return `COD:${code}`;
-
-  const rawDesc = sanitizeMojibakeText(
-    parada?.descMotivo || parada?.descNorm || "Motivo não informado"
-  );
-  const normalizedDesc = normalizeTextToken(rawDesc).replace(/[^A-Z0-9]/g, "");
-  return `TXT:${normalizedDesc || "MOTIVONAOINFORMADO"}`;
-};
-
 const todayISO = () => new Date().toISOString().split("T")[0];
 
-// ---------- CARDS ----------
-// Cor do anel é sempre semântica (status vs. meta), nunca decorativa por
-// métrica: verde = na meta, âmbar = perto, vermelho = abaixo. Sem meta,
-// usa o indigo institucional como neutro.
-const statusColorForValue = (value, target) => {
-  if (!Number.isFinite(target)) return { ring: "#4f46e5", text: "text-indigo-700", chip: "bg-indigo-50 text-indigo-700 border-indigo-200" };
-  const delta = value - target;
-  if (delta >= 0) return { ring: "#059669", text: "text-emerald-700", chip: "bg-emerald-50 text-emerald-700 border-emerald-200" };
-  if (delta >= -5) return { ring: "#d97706", text: "text-amber-700", chip: "bg-amber-50 text-amber-700 border-amber-200" };
-  return { ring: "#dc2626", text: "text-red-700", chip: "bg-red-50 text-red-700 border-red-200" };
-};
-
-const GaugeCard = ({ label, value, helper, target, trend }) => {
-  const radius = 34;
-  const circumference = 2 * Math.PI * radius;
-  const safe = clampPercent(value);
-  const offset = circumference - (safe / 100) * circumference;
-  const status = statusColorForValue(safe, target);
-
-  return (
-    <div className="bg-white border border-slate-200 rounded-2xl px-5 py-4 flex items-center gap-4 shadow-[0_1px_3px_rgba(15,23,42,0.08)]">
-      <div className="relative w-24 h-24 flex items-center justify-center shrink-0">
-        <svg width="100%" height="100%" viewBox="0 0 100 100" className="-rotate-90">
-          <circle cx="50" cy="50" r={radius} stroke="#e2e8f0" strokeWidth="8" fill="transparent" />
-          <circle
-            cx="50"
-            cy="50"
-            r={radius}
-            stroke={status.ring}
-            strokeWidth="8"
-            fill="transparent"
-            strokeDasharray={circumference}
-            strokeDashoffset={offset}
-            strokeLinecap="round"
-            className="transition-all duration-700 ease-out"
-          />
-        </svg>
-        <div className="absolute flex flex-col items-center">
-          <span className="text-xl font-bold text-slate-900 tabular-nums">
-            {safe.toFixed(1)}%
-          </span>
-        </div>
-      </div>
-      <div className="flex-1 min-w-0">
-        <p className="text-[11px] text-slate-500 uppercase tracking-[0.14em] font-semibold mb-1.5">
-          {label}
-        </p>
-        {Number.isFinite(target) ? (
-          <p className={`text-xs font-semibold ${status.text}`}>
-            Meta {target.toFixed(0)}% · {formatDelta(safe - target)}
-          </p>
-        ) : null}
-        {trend ? (
-          <p className="text-[11px] text-slate-500 leading-snug mt-0.5">{trend}</p>
-        ) : null}
-        {helper && (
-          <p className="text-[11px] text-slate-500 leading-snug mt-0.5">{helper}</p>
-        )}
-      </div>
-    </div>
-  );
-};
-
-const StatCard = ({ icon: Icon, label, value, helper }) => (
-  <div className="bg-white border border-slate-200 rounded-2xl px-5 py-4 flex items-center gap-4 shadow-[0_1px_3px_rgba(15,23,42,0.08)]">
-    <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-100">
-      <Icon size={18} className="text-indigo-600" />
-    </div>
-    <div className="min-w-0">
-      <p className="text-[11px] text-slate-500 uppercase tracking-[0.14em] font-semibold">
-        {label}
-      </p>
-      <p className="text-xl font-bold text-slate-900 leading-tight tabular-nums">{value}</p>
-      {helper && (
-        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-          {helper}
-        </p>
-      )}
-    </div>
-  </div>
-);
-
-// ---------- DASHBOARD ----------
-// Cálculo completo dos indicadores da tela (mesma conta para a tela e para a apresentação).
-// Recebe filtros explícitos para poder ser rodado por máquina.
-const computeOeeMetrics = ({
-  rangeStart,
-  rangeEnd,
-  dataInicioInd,
-  dataFimInd,
-  historicoProducaoReal,
-  historicoParadas,
-  capacidadeDiaria,
-  turnoHoras,
-  velocidadeMpm,
-  maquinaId,
-  maquinasDisponiveis,
-}) => {
-  let startISO = normalizeISODateInput(
-    rangeStart || dataInicioInd || todayISO()
-  );
-  let endISO = normalizeISODateInput(rangeEnd || dataFimInd || todayISO());
-
-  if (ISO_DATE_RE.test(startISO) && ISO_DATE_RE.test(endISO) && startISO > endISO) {
-    const tmp = startISO;
-    startISO = endISO;
-    endISO = tmp;
-  }
-
-  const startDate = parseISODate(startISO);
-  const endDate = parseISODate(endISO);
-  if (!startDate || !endDate) {
-    return {
-      diasNoPeriodo: 0,
-      oeeGlobal: 0,
-      disponibilidade: 0,
-      performance: 0,
-      qualidade: 0,
-      tempoTotalTurnoMin: 0,
-      tempoParadoMin: 0,
-      tempoRodandoMin: 0,
-      producaoTotalPcs: 0,
-      producaoTotalKg: 0,
-      producaoTotalRefugoRetrabalho: 0,
-      dailyProductionData: [],
-      paretoParadasData: [],
-      previousSnapshot: null,
-      principalParada: null,
-      coberturaParetoTop2: 0,
-      ganhoPotencialKg: 0,
-      janelaCriticaData: [],
-      janelaCriticaPrincipal: { slot: "--", duracao: 0, ocorrencias: 0 },
-    };
-  }
-
-  const maquinaSelecionadaObj = maquinaId
-    ? maquinasDisponiveis.find(
-        (m) =>
-          m.id === maquinaId ||
-          m.maquinaId === maquinaId ||
-          m.id === maquinaId ||
-          m.nomeExibicao === maquinaId
-      )
-    : null;
-  const nomeSelecionado = maquinaSelecionadaObj?.nomeExibicao || "";
-  // Máquinas retiradas de uso (ex.: Conformadora de Telhas) não devem
-  // entrar em nenhum total do OEE, mesmo com "Todas as Máquinas" selecionado.
-  const maquinasInativasKeysOee = new Set(
-    CATALOGO_MAQUINAS.filter((m) => !m.ativo).map((m) =>
-      normalizeMachineToken(String(m.maquinaId || m.nomeExibicao || ""))
-    )
-  );
-  const turnoMin = (Number(turnoHoras) || 0) * 60;
-  const capacidadeKgDia = Number(capacidadeDiaria) || 0;
-  const capacidadeKgMin = turnoMin > 0 ? capacidadeKgDia / turnoMin : 0;
-  const produtoByCode = new Map(
-    (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
-      normalizeProductCode(p?.cod),
-      p,
-    ])
-  );
-  const produtoByDesc = new Map(
-    (Array.isArray(CATALOGO_PRODUTOS) ? CATALOGO_PRODUTOS : []).map((p) => [
-      normalizeTextToken(p?.desc),
-      p,
-    ])
-  );
-  const getProdutoInfo = (cod) => produtoByCode.get(normalizeProductCode(cod));
-  const getProdutoFromItem = (item) => {
-    const codeCandidates = [
-      item?.cod,
-      item?.codigo,
-      item?.CODIGO,
-      item?.codProduto,
-      item?.produtoCodigo,
-    ];
-    for (const code of codeCandidates) {
-      const foundByCode = getProdutoInfo(code);
-      if (foundByCode) return foundByCode;
-    }
-    const descCandidates = [item?.desc, item?.descricao, item?.DESCRICAO];
-    for (const desc of descCandidates) {
-      const foundByDesc = produtoByDesc.get(normalizeTextToken(desc));
-      if (foundByDesc) return foundByDesc;
-    }
-    return null;
-  };
-  const calcPerformancePercent = (metros, kg, tempoMin) => {
-    const idealMetros = tempoMin * velocidadeMpm;
-    if (idealMetros > 0 && metros > 0) {
-      return (metros / idealMetros) * 100;
-    }
-    const idealKg = tempoMin * capacidadeKgMin;
-    if (idealKg > 0 && kg > 0) {
-      return (kg / idealKg) * 100;
-    }
-    return 0;
-  };
-
-  // --- FUNÃ‡ÃƒO DE FILTRO CENTRALIZADA (CORRIGIDA) ---
-  const filterData = (
-    item,
-    rangeStartFilter = startISO,
-    rangeEndFilter = endISO,
-    options = {}
-  ) => {
-      const { ignoreOriginExclusion = false } = options;
-      // 1. Filtro de Data
-      const itemISO = getItemDateISO(item);
-      if (!itemISO) return false;
-      const dataOk =
-        ISO_DATE_RE.test(itemISO) && itemISO >= rangeStartFilter && itemISO <= rangeEndFilter;
-      
-      // 2. Filtro de MÃ¡quina (aceita id ou nome)
-      const machineCandidates = [
-        item.maquinaId,
-        item.maquinaid,
-        item.maquina,
-        item.maquinaNome,
-        item.maquinaExibicao,
-        item.nomeMaquina,
-        item.equipamento,
-        item.eqp,
-      ];
-      const machineTokens = machineCandidates
-        .map((value) => normalizeMachineToken(value))
-        .filter(Boolean);
-      const tokenSelecionado = normalizeMachineToken(maquinaId);
-      const tokenNomeSelecionado = normalizeMachineToken(nomeSelecionado);
-      const selectedTokens = [tokenSelecionado, tokenNomeSelecionado].filter(Boolean);
-
-      const maquinaAtivaOk = !machineTokens.some((tk) => maquinasInativasKeysOee.has(tk));
-
-      const maquinaOk =
-        maquinaAtivaOk &&
-        (!maquinaId ||
-          selectedTokens.some((tkSel) => machineTokens.some((tkReg) => tkReg === tkSel)));
-
-      const isProducao =
-        "cod" in item || "qtd" in item || "pesoTotal" in item || "pesoPorPeca" in item;
-      const origem = String(item.origem || "").toUpperCase();
-      const origemOk =
-        ignoreOriginExclusion ||
-        !isProducao ||
-        ORIGENS_PERMITIDAS_OEE.has(origem);
-
-      return dataOk && maquinaOk && origemOk;
-  };
-
-  const prodFiltradaPrincipal = Array.isArray(historicoProducaoReal)
-    ? historicoProducaoReal.filter(filterData)
-    : [];
-  const prodFiltradaComOrigens = Array.isArray(historicoProducaoReal)
-    ? historicoProducaoReal.filter((item) =>
-        filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
-      )
-    : [];
-  const prodFiltrada =
-    prodFiltradaPrincipal.length > 0 ? prodFiltradaPrincipal : prodFiltradaComOrigens;
-
-  const prodDiasSet = new Set(
-    prodFiltrada
-      .map((item) => getItemDateISO(item))
-      .filter((iso) => ISO_DATE_RE.test(iso))
-  );
-
-  const diasContados = new Set();
-  if (endDate >= startDate) {
-    for (
-      let dt = new Date(startDate);
-      dt <= endDate;
-      dt = new Date(dt.getTime() + MS_PER_DAY)
-    ) {
-      const iso = dt.toISOString().split("T")[0];
-      const day = dt.getDay();
-      const isWeekend = day === 0 || day === 6;
-      if (!isWeekend || prodDiasSet.has(iso)) {
-        diasContados.add(iso);
-      }
-    }
-  }
-
-  const paradasFiltradas = Array.isArray(historicoParadas)
-    ? historicoParadas.filter(filterData)
-    : [];
-
-  // --- CÃLCULO DE PARADAS ---
-  // Filtra apenas perdas reais (exclui TU001 que é produção)
-  const isPerdaReal = (p) => {
-    const codMotivo = String(p.codMotivo || p.motivoCodigo || "")
-      .trim()
-      .toUpperCase();
-    return codMotivo !== "TU001";
-  };
-  const perdasDeDisponibilidade = paradasFiltradas.filter(isPerdaReal);
-
-  const getDuracaoMin = (p) => {
-    const parseMinutes = (value) => {
-      if (value == null) return 0;
-      if (typeof value === "number" && Number.isFinite(value)) return value;
-      const raw = String(value).trim().replace(",", ".");
-      const num = Number(raw);
-      if (Number.isFinite(num)) return num;
-      const match = raw.match(/-?\d+(\.\d+)?/);
-      return match ? Number(match[0]) : 0;
-    };
-
-    const direto = parseMinutes(p.duracao) || parseMinutes(p.duracaoMinutos);
-    if (direto) return direto;
-
-    const paraMin = (hhmm) => {
-      if (!hhmm || typeof hhmm !== "string" || !hhmm.includes(":")) return 0;
-      const [h, m] = hhmm.split(":").map((v) => Number(v));
-      return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
-    };
-
-    const inicio = p.horaInicio || p.inicio;
-    const fim = p.horaFim || p.fim;
-    const diff = paraMin(fim) - paraMin(inicio);
-    return diff > 0 ? diff : 0;
-  };
-
-  const perdasBase = perdasDeDisponibilidade.length
-    ? perdasDeDisponibilidade
-    : (Array.isArray(historicoParadas)
-        ? historicoParadas.filter((item) =>
-            filterData(item, startISO, endISO, { ignoreOriginExclusion: true })
-          )
-        : []
-      ).filter(isPerdaReal);
-
-  const summarizePeriod = (snapshotStartISO, snapshotEndISO) => {
-    const snapshotStart = parseISODate(snapshotStartISO);
-    const snapshotEnd = parseISODate(snapshotEndISO);
-    if (!snapshotStart || !snapshotEnd) return null;
-
-    const prodPrincipal = Array.isArray(historicoProducaoReal)
-      ? historicoProducaoReal.filter((item) =>
-          filterData(item, snapshotStartISO, snapshotEndISO)
-        )
-      : [];
-    const prodComOrigens = Array.isArray(historicoProducaoReal)
-      ? historicoProducaoReal.filter((item) =>
-          filterData(item, snapshotStartISO, snapshotEndISO, {
-            ignoreOriginExclusion: true,
-          })
-        )
-      : [];
-    const prod = prodPrincipal.length > 0 ? prodPrincipal : prodComOrigens;
-
-    const prodDays = new Set(
-      prod
-        .map((item) => getItemDateISO(item))
-        .filter((iso) => ISO_DATE_RE.test(iso))
-    );
-
-    const diasContadosSnapshot = new Set();
-    if (snapshotEnd >= snapshotStart) {
-      for (
-        let dt = new Date(snapshotStart);
-        dt <= snapshotEnd;
-        dt = new Date(dt.getTime() + MS_PER_DAY)
-      ) {
-        const iso = dt.toISOString().split("T")[0];
-        const day = dt.getDay();
-        const isWeekend = day === 0 || day === 6;
-        if (!isWeekend || prodDays.has(iso)) {
-          diasContadosSnapshot.add(iso);
-        }
-      }
-    }
-
-    const paradas = Array.isArray(historicoParadas)
-      ? historicoParadas.filter((item) =>
-          filterData(item, snapshotStartISO, snapshotEndISO)
-        )
-      : [];
-
-    const perdas = paradas.filter((p) => {
-      const codMotivo = String(p.codMotivo || p.motivoCodigo || "").toUpperCase();
-      return codMotivo !== "TU001";
-    });
-
-    const paradasPorDiaSnapshot = new Map();
-    perdas.forEach((p) => {
-      const iso = getItemDateISO(p);
-      if (!ISO_DATE_RE.test(iso)) return;
-      paradasPorDiaSnapshot.set(
-        iso,
-        (paradasPorDiaSnapshot.get(iso) || 0) + getDuracaoMin(p)
-      );
-    });
-
-    const diasNoPeriodoSnapshot = new Set([
-      ...prodDays,
-      ...paradasPorDiaSnapshot.keys(),
-    ]).size;
-    const tempoTotalTurnoSnapshot = diasNoPeriodoSnapshot * turnoMin;
-    const tempoParadoSnapshot = perdas.reduce(
-      (acc, p) => acc + getDuracaoMin(p),
-      0
-    );
-    const tempoRodandoSnapshot = Math.max(
-      0,
-      tempoTotalTurnoSnapshot - tempoParadoSnapshot
-    );
-    const disponibilidadeSnapshot =
-      tempoTotalTurnoSnapshot > 0
-        ? (tempoRodandoSnapshot / tempoTotalTurnoSnapshot) * 100
-        : 0;
-
-    let producaoTotalMetrosSnapshot = 0;
-    let producaoTotalKgSnapshot = 0;
-    let producaoBoasSnapshot = 0;
-    let producaoRefugoRetrabalhoSnapshot = 0;
-    prod.forEach((item) => {
-      const qtd = clampNonNegative(Number(item.qtd) || 0);
-      const prodInfo = getProdutoFromItem(item);
-      const compRegistro = Number(item.comp || item.compMetros || 0);
-      const compCatalogo = Number(prodInfo?.comp || 0);
-      const comp =
-        clampNonNegative(
-          prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
-        );
-      producaoTotalMetrosSnapshot += qtd * comp;
-
-      let peso = clampNonNegative(Number(item.pesoTotal) || 0);
-      if (!peso && prodInfo) {
-        if (prodInfo.custom) {
-          const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
-          peso = qtd * comp * kgMetro;
-        } else {
-          peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
-        }
-      }
-      producaoTotalKgSnapshot += peso;
-
-      producaoBoasSnapshot += qtd;
-      producaoRefugoRetrabalhoSnapshot +=
-        clampNonNegative(Number(item.qtdRefugo) || 0) +
-        clampNonNegative(Number(item.qtdRetrabalho) || 0);
-    });
-
-    const performanceSnapshot = calcPerformancePercent(
-      producaoTotalMetrosSnapshot,
-      producaoTotalKgSnapshot,
-      tempoRodandoSnapshot
-    );
-    const producaoTotalPecasSnapshot =
-      producaoBoasSnapshot + producaoRefugoRetrabalhoSnapshot;
-    const qualidadeSnapshot =
-      producaoTotalPecasSnapshot > 0
-        ? (producaoBoasSnapshot / producaoTotalPecasSnapshot) * 100
-        : 100;
-    const oeeSnapshot =
-      (disponibilidadeSnapshot / 100) *
-      (performanceSnapshot / 100) *
-      (qualidadeSnapshot / 100) *
-      100;
-
-    return {
-      oeeGlobal: oeeSnapshot,
-      disponibilidade: disponibilidadeSnapshot,
-      performance: performanceSnapshot,
-      qualidade: qualidadeSnapshot,
-      producaoTotalKg: producaoTotalKgSnapshot,
-    };
-  };
-
-  const paradasPorDia = new Map();
-  perdasBase.forEach((p) => {
-    const iso = getItemDateISO(p);
-    if (!ISO_DATE_RE.test(iso)) return;
-    paradasPorDia.set(iso, (paradasPorDia.get(iso) || 0) + getDuracaoMin(p));
-  });
-
-  const diasNoPeriodo = new Set([...prodDiasSet, ...paradasPorDia.keys()]).size;
-  const tempoTotalTurnoMin = diasNoPeriodo * (Number(turnoHoras) || 0) * 60;
-
-  const tempoParadoMin = perdasBase.reduce(
-    (acc, p) => acc + getDuracaoMin(p),
-    0
-  );
-
-  const tempoRodandoMin = Math.max(0, tempoTotalTurnoMin - tempoParadoMin);
-  const disponibilidade =
-    tempoTotalTurnoMin > 0
-      ? (tempoRodandoMin / tempoTotalTurnoMin) * 100
-      : 0;
-
-  const janelaDuracaoMap = new Map();
-  const janelaOcorrenciasMap = new Map();
-  perdasBase.forEach((p) => {
-    const cod = String(p.codMotivo || p.motivoCodigo || "").trim().toUpperCase();
-    if (cod === "PP006") return;
-    const ini = p.horaInicio || p.inicio || p.inicioNorm;
-    const rawHour = String(ini || "").split(":")[0];
-    const hour = Number(rawHour);
-    if (!Number.isFinite(hour) || hour < 0 || hour > 23) return;
-    const slot = `${String(hour).padStart(2, "0")}:00`;
-    const dur = getDuracaoMin(p);
-    janelaDuracaoMap.set(slot, (janelaDuracaoMap.get(slot) || 0) + dur);
-    janelaOcorrenciasMap.set(slot, (janelaOcorrenciasMap.get(slot) || 0) + 1);
-  });
-
-  const janelaCriticaData = Array.from({ length: 24 }, (_, hour) => {
-    const slot = `${String(hour).padStart(2, "0")}:00`;
-    return {
-      slot,
-      duracao: Number((janelaDuracaoMap.get(slot) || 0).toFixed(1)),
-      ocorrencias: janelaOcorrenciasMap.get(slot) || 0,
-    };
-  });
-  const janelaCriticaPrincipal = janelaCriticaData.reduce(
-    (max, item) => (item.duracao > max.duracao ? item : max),
-    { slot: "--", duracao: 0, ocorrencias: 0 }
-  );
-          
-  // --- CÃLCULO DE PRODUÃ‡ÃƒO ---
-  let producaoTotalPcs = 0;
-  let producaoTotalKg = 0;
-  let producaoTotalMetros = 0;
-  let producaoTotalRefugoRetrabalho = 0;
-  const dailyMap = {};
-
-  if (endDate >= startDate) {
-    for (
-      let dt = new Date(startDate);
-      dt <= endDate;
-      dt = new Date(dt.getTime() + MS_PER_DAY)
-    ) {
-      const iso = dt.toISOString().split("T")[0];
-      dailyMap[iso] = {
-        date: iso,
-        pieces: 0,
-        weightKg: 0,
-        meters: 0,
-        refugoRetrabalho: 0,
-        paradasMin: paradasPorDia.get(iso) || 0,
-        counted: diasContados.has(iso),
-        turnoMin,
-      };
-    }
-  }
-
-  prodFiltrada.forEach((item) => {
-    const iso = getItemDateISO(item);
-    const qtd = clampNonNegative(Number(item.qtd) || 0);
-    const prodInfo = getProdutoFromItem(item);
-    const compRegistro = Number(item.comp || item.compMetros || 0);
-    const compCatalogo = Number(prodInfo?.comp || 0);
-    const comp =
-      clampNonNegative(
-        prodInfo && prodInfo.custom ? compRegistro : compCatalogo || compRegistro
-      );
-
-    producaoTotalPcs += qtd;
-    producaoTotalMetros += qtd * comp;
-
-    // Usa peso jÃ¡ salvo no registro; se nÃ£o houver, calcula a partir do catÃ¡logo
-    let peso = clampNonNegative(Number(item.pesoTotal) || 0);
-    if (!peso) {
-      if (prodInfo) {
-        if (prodInfo.custom) {
-          const kgMetro = clampNonNegative(Number(prodInfo.kgMetro || 0));
-          peso = qtd * comp * kgMetro;
-        } else {
-          peso = qtd * clampNonNegative(Number(prodInfo.pesoUnit || 0));
-        }
-      }
-    }
-
-    producaoTotalKg += peso;
-
-    const refugoRetrabalho =
-      clampNonNegative(Number(item.qtdRefugo) || 0) +
-      clampNonNegative(Number(item.qtdRetrabalho) || 0);
-    producaoTotalRefugoRetrabalho += refugoRetrabalho;
-
-    if (dailyMap[iso]) {
-      dailyMap[iso].pieces += qtd;
-      dailyMap[iso].weightKg += peso;
-      dailyMap[iso].meters += qtd * comp;
-      dailyMap[iso].refugoRetrabalho += refugoRetrabalho;
-    }
-  });
-
-  const dailyProductionData = Object.values(dailyMap)
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((d) => ({
-      ...d,
-      label: formatDateBR(d.date).slice(0, 5),
-      disponibilidadeDia:
-        d.counted && d.turnoMin > 0
-          ? ((Math.max(0, d.turnoMin - d.paradasMin) / d.turnoMin) * 100)
-          : 0,
-      performanceDia:
-        d.counted && Math.max(0, d.turnoMin - d.paradasMin) > 0
-          ? (d.meters / (Math.max(0, d.turnoMin - d.paradasMin) * velocidadeMpm)) * 100
-          : 0,
-      qualidadeDia:
-        d.pieces + d.refugoRetrabalho > 0
-          ? (d.pieces / (d.pieces + d.refugoRetrabalho)) * 100
-          : 100,
-      weightKg: Number(d.weightKg.toFixed(1)),
-    }));
-
-  // --- PARETO (TOP 5) ---
-  const motivosMap = {};
-  const motivosLabelMap = {};
-  const perdasParaPareto = perdasBase;
-
-  const motivosRegistrosMap = {};
-  perdasParaPareto.forEach((p) => {
-    const key = getMotivoGroupKey(p);
-    const label = sanitizeMojibakeText(
-      p.descMotivo || p.descNorm || p.motivoCodigo || p.codMotivo || "Motivo não informado"
-    );
-    const dur = getDuracaoMin(p);
-    motivosMap[key] = (motivosMap[key] || 0) + dur;
-    if (!motivosLabelMap[key] || label.length > motivosLabelMap[key].length) {
-      motivosLabelMap[key] = label;
-    }
-    if (!motivosRegistrosMap[key]) motivosRegistrosMap[key] = [];
-    motivosRegistrosMap[key].push(p);
-  });
-
-  const paretoParadasData = Object.entries(motivosMap)
-    .map(([key, duracao]) => ({
-      motivo: motivosLabelMap[key] || "Motivo não informado",
-      duracao,
-      registros: motivosRegistrosMap[key] || [],
-    }))
-    .sort((a, b) => b.duracao - a.duracao)
-    .slice(0, 5);
-
-  // OEE
-  const diasPerformance = new Set([...prodDiasSet, ...paradasPorDia.keys()]);
-  const tempoTotalTurnoMinPerf = diasPerformance.size * turnoMin;
-  const tempoParadoMinPerf = Array.from(diasPerformance).reduce(
-    (acc, iso) => acc + (paradasPorDia.get(iso) || 0),
-    0
-  );
-  const tempoRodandoMinPerf = Math.max(0, tempoTotalTurnoMinPerf - tempoParadoMinPerf);
-  const performance = calcPerformancePercent(
-    producaoTotalMetros,
-    producaoTotalKg,
-    tempoRodandoMinPerf
-  );
-  const producaoTotalPecasComPerdas = producaoTotalPcs + producaoTotalRefugoRetrabalho;
-  const qualidade =
-    producaoTotalPecasComPerdas > 0
-      ? (producaoTotalPcs / producaoTotalPecasComPerdas) * 100
-      : 100;
-  const oeeGlobal =
-    (disponibilidade / 100) * (performance / 100) * (qualidade / 100) * 100;
-
-  const diasSpan = Math.max(
-    1,
-    Math.floor((endDate.getTime() - startDate.getTime()) / MS_PER_DAY) + 1
-  );
-  const prevEndDate = new Date(startDate.getTime() - MS_PER_DAY);
-  const prevStartDate = new Date(prevEndDate.getTime() - (diasSpan - 1) * MS_PER_DAY);
-  const prevStartISO = normalizeISODateInput(prevStartDate);
-  const prevEndISO = normalizeISODateInput(prevEndDate);
-  const previousSnapshot = summarizePeriod(prevStartISO, prevEndISO);
-
-  const totalParetoMin = paretoParadasData.reduce(
-    (acc, item) => acc + Number(item.duracao || 0),
-    0
-  );
-  const principalParada = paretoParadasData.length ? paretoParadasData[0] : null;
-  const coberturaParetoTop2 =
-    totalParetoMin > 0
-      ? ((Number(paretoParadasData[0]?.duracao || 0) +
-          Number(paretoParadasData[1]?.duracao || 0)) /
-          totalParetoMin) *
-        100
-      : 0;
-  const ganhoPotencialKg =
-    performance > 0
-      ? Math.max(0, ((40 / performance) - 1) * producaoTotalKg)
-      : 0;
-
-  return {
-    diasNoPeriodo,
-    oeeGlobal,
-    disponibilidade,
-    performance,
-    qualidade,
-    producaoTotalRefugoRetrabalho,
-    tempoTotalTurnoMin,
-    tempoParadoMin,
-    tempoRodandoMin,
-    producaoTotalPcs,
-    producaoTotalKg,
-    dailyProductionData,
-    paretoParadasData,
-    previousSnapshot,
-    principalParada,
-    coberturaParetoTop2,
-    ganhoPotencialKg,
-    janelaCriticaData,
-    janelaCriticaPrincipal,
-  };
-};
-
-// --- GERAÇÃO DE APRESENTAÇÃO PPTX ---
-// Capa → 1 slide por máquina (espelho da tela filtrada) → resumo comparativo.
-// Se houver máquina selecionada no filtro, gera só a dela.
-const montarApresentacaoOee = async ({
-  PptxGenJS,
-  rangeStart,
-  rangeEnd,
-  dataInicioInd,
-  dataFimInd,
-  historicoProducaoReal,
-  historicoParadas,
-  capacidadeDiaria,
-  turnoHoras,
-  velocidadeMpm,
-  maquinaId,
-  maquinasDisponiveis,
-}) => {
-  const prs = new PptxGenJS();
-  prs.layout = "LAYOUT_WIDE"; // 13.33 × 7.5 in
-  prs.title = "Relatório OEE por máquina";
-  prs.author = "OEE Analytics";
-
-  let startISO = normalizeISODateInput(rangeStart || dataInicioInd || todayISO());
-  let endISO = normalizeISODateInput(rangeEnd || dataFimInd || todayISO());
-  if (startISO > endISO) [startISO, endISO] = [endISO, startISO];
-  const periodoLabel = `${formatDateBR(startISO)} a ${formatDateBR(endISO)}`;
-  const geradoEm = new Date().toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
-
-  const FONT = "Calibri";
-  const PAL = {
-    bg: "F8FAFC", ink: "0F172A", muted: "64748B", faint: "E2E8F0", line: "CBD5E1",
-    card: "FFFFFF", accent: "4F46E5", accentLt: "EEF2FF",
-    good: "059669", goodLt: "D1FAE5", warn: "D97706", warnLt: "FEF3C7",
-    bad: "DC2626", badLt: "FEE2E2", prod: "22C55E", slate: "334155", peak: "F59E0B",
-  };
-  const W = 13.33;
-  const M = 0.35; // margem lateral
-  const CW = W - M * 2;
-
-  const nf0 = (v) => Math.round(Number(v) || 0).toLocaleString("pt-BR");
-  const pct = (v) => `${(Number(v) || 0).toFixed(1)}%`;
-  const pp = (v) => `${v > 0 ? "+" : ""}${(Number(v) || 0).toFixed(1)} p.p.`;
-  const truncate = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
-  const statusColor = (value, target) => {
-    const d = (Number(value) || 0) - target;
-    if (d >= 0) return PAL.good;
-    if (d >= -10) return PAL.warn;
-    return PAL.bad;
-  };
-  const txt = (slide, text, opts) =>
-    slide.addText(text, { fontFace: FONT, color: PAL.ink, margin: 0, ...opts });
-  const card = (slide, x, y, w, h, fill = PAL.card) =>
-    slide.addShape(prs.ShapeType.rect, { x, y, w, h, fill: { color: fill }, line: { color: PAL.faint, width: 0.75 } });
-
-  const addHeader = (slide, titulo, subtitulo) => {
-    slide.background = { color: PAL.bg };
-    slide.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: W, h: 0.62, fill: { color: PAL.ink }, line: { type: "none" } });
-    slide.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.09, h: 0.62, fill: { color: PAL.accent }, line: { type: "none" } });
-    txt(slide, titulo, { x: M, y: 0, w: 8.6, h: 0.62, fontSize: 18, bold: true, color: "FFFFFF", valign: "middle" });
-    txt(slide, subtitulo, { x: 8.6, y: 0, w: W - 8.6 - M, h: 0.62, fontSize: 11, color: "CBD5E1", align: "right", valign: "middle" });
-  };
-  const addFooter = (slide, n) => {
-    txt(slide, `Dashboard OEE  ·  ${periodoLabel}  ·  gerado em ${geradoEm}`, {
-      x: M, y: 7.18, w: CW - 1, h: 0.22, fontSize: 8, color: PAL.muted,
-    });
-    txt(slide, String(n), { x: W - M - 1, y: 7.18, w: 1, h: 0.22, fontSize: 8, color: PAL.muted, align: "right" });
-  };
-
-  const metricasDe = (maqId) =>
-    computeOeeMetrics({
-      rangeStart: startISO,
-      rangeEnd: endISO,
-      dataInicioInd,
-      dataFimInd,
-      historicoProducaoReal,
-      historicoParadas,
-      capacidadeDiaria,
-      turnoHoras,
-      velocidadeMpm,
-      maquinaId: maqId,
-      maquinasDisponiveis,
-    });
-
-  // máquinas no escopo (selecionada, ou todas com produção/parada no período)
-  const candidatas = maquinaId
-    ? maquinasDisponiveis.filter((m) => m.id === maquinaId || m.nomeExibicao === maquinaId)
-    : maquinasDisponiveis;
-  const maquinas = candidatas
-    .map((m) => ({ ...m, met: metricasDe(m.id) }))
-    .filter((m) => maquinaId || m.met.producaoTotalPcs > 0 || m.met.tempoParadoMin > 0);
-
-  if (!maquinas.length) return null;
-
-  // Consolidado: soma as máquinas (cada uma com seu próprio turno). A conta
-  // "todas as máquinas" da tela usa um turno só para todas, o que distorce o total.
-  const consolidar = () => {
-    const todas = metricasDe(""); // só para o pareto geral de motivos
-    const soma = (k) => maquinas.reduce((acc, m) => acc + (Number(m.met[k]) || 0), 0);
-    const turno = soma("tempoTotalTurnoMin");
-    const parado = soma("tempoParadoMin");
-    const rodando = maquinas.reduce((acc, m) => acc + Math.max(0, m.met.tempoTotalTurnoMin - m.met.tempoParadoMin), 0);
-    const pecas = soma("producaoTotalPcs");
-    const perdas = soma("producaoTotalRefugoRetrabalho");
-    const disponibilidade = turno > 0 ? (Math.max(0, turno - parado) / turno) * 100 : 0;
-    const performance = rodando > 0
-      ? maquinas.reduce((acc, m) => acc + m.met.performance * Math.max(0, m.met.tempoTotalTurnoMin - m.met.tempoParadoMin), 0) / rodando
-      : 0;
-    const qualidade = pecas + perdas > 0 ? (pecas / (pecas + perdas)) * 100 : 100;
-    return {
-      oeeGlobal: (disponibilidade / 100) * (performance / 100) * (qualidade / 100) * 100,
-      disponibilidade,
-      performance,
-      qualidade,
-      tempoTotalTurnoMin: turno,
-      tempoParadoMin: parado,
-      producaoTotalPcs: pecas,
-      producaoTotalKg: soma("producaoTotalKg"),
-      paretoParadasData: todas.paretoParadasData,
-    };
-  };
-  const geral = maquinaId ? maquinas[0].met : consolidar();
-  let pagina = 0;
-
-  // ═════════════════════════ CAPA ═════════════════════════
-  {
-    const sl = prs.addSlide();
-    pagina += 1;
-    sl.background = { color: PAL.ink };
-    sl.addShape(prs.ShapeType.rect, { x: 0, y: 0, w: 0.16, h: 7.5, fill: { color: PAL.accent }, line: { type: "none" } });
-    txt(sl, "RELATÓRIO DE PERFORMANCE", { x: 0.9, y: 2.0, w: 11, h: 0.4, fontSize: 14, bold: true, color: "A5B4FC", charSpacing: 3 });
-    txt(sl, maquinaId ? maquinas[0].nomeExibicao : "OEE por máquina", { x: 0.9, y: 2.45, w: 11.5, h: 1.1, fontSize: 44, bold: true, color: "FFFFFF" });
-    txt(sl, periodoLabel, { x: 0.9, y: 3.6, w: 11, h: 0.5, fontSize: 20, color: "CBD5E1" });
-    const resumoCapa = maquinaId
-      ? `OEE ${pct(geral.oeeGlobal)}  ·  Disponibilidade ${pct(geral.disponibilidade)}  ·  ${nf0(geral.producaoTotalPcs)} peças`
-      : `${maquinas.length} máquinas  ·  OEE geral ${pct(geral.oeeGlobal)}  ·  Disponibilidade ${pct(geral.disponibilidade)}  ·  ${nf0(geral.producaoTotalPcs)} peças`;
-    txt(sl, resumoCapa, { x: 0.9, y: 4.5, w: 11.5, h: 0.4, fontSize: 14, color: "94A3B8" });
-    txt(sl, `Gerado em ${geradoEm}`, { x: 0.9, y: 6.8, w: 6, h: 0.3, fontSize: 10, color: "64748B" });
-  }
-
-  // ═══════════════════ SLIDE POR MÁQUINA ═══════════════════
-  const slideMaquina = (nome, met) => {
-    const sl = prs.addSlide();
-    pagina += 1;
-    addHeader(sl, truncate(nome, 48), periodoLabel);
-    const prev = met.previousSnapshot || {};
-
-    // 1) Gauges: OEE · Disponibilidade · Performance · Qualidade
-    const gauges = [
-      { label: "OEE", value: met.oeeGlobal, meta: META_KPIS.oeeGlobal, prev: prev.oeeGlobal },
-      { label: "Disponibilidade", value: met.disponibilidade, meta: META_KPIS.disponibilidade, prev: prev.disponibilidade },
-      { label: "Performance", value: met.performance, meta: META_KPIS.performance, prev: prev.performance },
-      { label: "Qualidade", value: met.qualidade, meta: META_KPIS.qualidade, prev: prev.qualidade },
-    ];
-    const gW = (CW - 0.2 * 3) / 4;
-    gauges.forEach((g, i) => {
-      const x = M + i * (gW + 0.2);
-      const y = 0.8;
-      const h = 1.25;
-      const cor = statusColor(g.value, g.meta);
-      card(sl, x, y, gW, h);
-      sl.addShape(prs.ShapeType.rect, { x, y, w: 0.06, h, fill: { color: cor }, line: { type: "none" } });
-      txt(sl, g.label.toUpperCase(), { x: x + 0.22, y: y + 0.12, w: gW - 0.4, h: 0.22, fontSize: 9, bold: true, color: PAL.muted, charSpacing: 1.5 });
-      txt(sl, pct(g.value), { x: x + 0.22, y: y + 0.36, w: gW - 0.4, h: 0.5, fontSize: 28, bold: true, color: cor });
-      const delta = Number.isFinite(Number(g.prev)) ? (Number(g.value) || 0) - Number(g.prev) : null;
-      const linha2 = `Meta ${g.meta}%  ·  ${pp((Number(g.value) || 0) - g.meta)}` +
-        (delta == null ? "" : `   |   vs anterior ${pp(delta)}`);
-      txt(sl, linha2, { x: x + 0.22, y: y + 0.9, w: gW - 0.3, h: 0.24, fontSize: 9, color: PAL.muted });
-    });
-
-    // 2) Indicadores de apoio
-    const pecasDias = met.diasNoPeriodo > 0 ? met.producaoTotalPcs / met.diasNoPeriodo : 0;
-    const jan = met.janelaCriticaPrincipal || { slot: "--", duracao: 0, ocorrencias: 0 };
-    const stats = [
-      { label: "Produção", value: `${nf0(met.producaoTotalPcs)} un.`, sub: `${nf0(met.producaoTotalKg)} kg  ·  ${nf0(pecasDias)} un./dia` },
-      { label: "Tempo parado", value: `${nf0(met.tempoParadoMin)} min`, sub: met.tempoTotalTurnoMin > 0 ? `${pct((met.tempoParadoMin / met.tempoTotalTurnoMin) * 100)} do turno` : "—" },
-      { label: "Tempo de turno", value: `${nf0(met.tempoTotalTurnoMin)} min`, sub: `${met.diasNoPeriodo} dia(s) com registro` },
-      { label: "Janela crítica", value: jan.duracao > 0 ? jan.slot : "—", sub: jan.duracao > 0 ? `${nf0(jan.duracao)} min em ${jan.ocorrencias} parada(s)` : "sem paradas" },
-    ];
-    stats.forEach((s, i) => {
-      const x = M + i * (gW + 0.2);
-      const y = 2.17;
-      card(sl, x, y, gW, 0.78);
-      txt(sl, s.label.toUpperCase(), { x: x + 0.22, y: y + 0.08, w: gW - 0.4, h: 0.2, fontSize: 8, bold: true, color: PAL.muted, charSpacing: 1.2 });
-      txt(sl, s.value, { x: x + 0.22, y: y + 0.27, w: gW - 0.4, h: 0.3, fontSize: 17, bold: true });
-      txt(sl, s.sub, { x: x + 0.22, y: y + 0.56, w: gW - 0.3, h: 0.18, fontSize: 8.5, color: PAL.muted });
-    });
-
-    const chartBase = {
-      fontFace: FONT,
-      catAxisLabelFontFace: FONT,
-      valAxisLabelFontFace: FONT,
-      catAxisLabelColor: PAL.muted,
-      valAxisLabelColor: PAL.muted,
-      catAxisLineShow: true,
-      catAxisLineColor: PAL.line,
-      valAxisLineShow: false,
-      valGridLine: { color: "EEF2F6", style: "solid", size: 0.5 },
-      showLegend: false,
-      dataLabelFontFace: FONT,
-    };
-
-    // 3) Produção diária
-    const yCharts = 3.08;
-    const hCharts = 2.3;
-    const wProd = 7.55;
-    card(sl, M, yCharts, wProd, hCharts);
-    txt(sl, "Produção diária (peças)", { x: M + 0.2, y: yCharts + 0.1, w: 5, h: 0.26, fontSize: 11, bold: true });
-    const daily = met.dailyProductionData || [];
-    if (daily.some((d) => d.pieces > 0)) {
-      sl.addChart(prs.ChartType.bar, [{ name: "Peças", labels: daily.map((d) => d.label), values: daily.map((d) => d.pieces) }], {
-        ...chartBase,
-        x: M + 0.1, y: yCharts + 0.38, w: wProd - 0.2, h: hCharts - 0.45,
-        barDir: "col",
-        barGapWidthPct: 40,
-        chartColors: [PAL.prod],
-        catAxisLabelFontSize: daily.length > 20 ? 7 : 8,
-        valAxisLabelFontSize: 8,
-        valAxisLabelFormatCode: "#,##0",
-        showValue: daily.length <= 23,
-        dataLabelFontSize: 7,
-        dataLabelColor: PAL.slate,
-        dataLabelFormatCode: "#,##0;;;",
-        dataLabelPosition: "outEnd",
-      });
-    } else {
-      txt(sl, "Sem produção apontada no período.", { x: M + 0.2, y: yCharts + 1.0, w: wProd - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
-    }
-
-    // 4) Top 5 motivos de parada
-    const xPar = M + wProd + 0.2;
-    const wPar = CW - wProd - 0.2;
-    card(sl, xPar, yCharts, wPar, hCharts);
-    const pareto = met.paretoParadasData || [];
-    const totPar = met.tempoParadoMin || 0;
-    txt(sl, "Top 5 motivos de parada", { x: xPar + 0.2, y: yCharts + 0.1, w: wPar - 0.4, h: 0.26, fontSize: 11, bold: true });
-    if (pareto.length) {
-      sl.addChart(prs.ChartType.bar, [{
-        name: "Minutos",
-        labels: pareto.map((p) => truncate(p.motivo, 30)),
-        values: pareto.map((p) => Math.round(p.duracao)),
-      }], {
-        ...chartBase,
-        x: xPar + 0.05, y: yCharts + 0.38, w: wPar - 0.15, h: hCharts - 0.45,
-        barDir: "bar",
-        barGapWidthPct: 45,
-        chartColors: [PAL.bad],
-        catAxisOrientation: "maxMin",
-        catAxisLabelFontSize: 8,
-        valAxisHidden: true,
-        valGridLine: { style: "none" },
-        showValue: true,
-        dataLabelFontSize: 8,
-        dataLabelColor: PAL.ink,
-        dataLabelFormatCode: '#,##0" min"',
-        dataLabelPosition: "outEnd",
-      });
-    } else {
-      txt(sl, "Sem paradas registradas no período.", { x: xPar + 0.2, y: yCharts + 1.0, w: wPar - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
-    }
-
-    // 5) Janela crítica por horário
-    const yJan = yCharts + hCharts + 0.14;
-    const hJan = 7.08 - yJan;
-    card(sl, M, yJan, CW, hJan);
-    txt(sl, "Janela crítica por horário (min parados por hora de início)", { x: M + 0.2, y: yJan + 0.08, w: 8, h: 0.24, fontSize: 11, bold: true });
-    const janData = met.janelaCriticaData || [];
-    if (janData.some((j) => j.duracao > 0)) {
-      const picoIdx = janData.reduce((best, j, i) => (j.duracao > janData[best].duracao ? i : best), 0);
-      txt(sl, `Pico: ${janData[picoIdx].slot} (${nf0(janData[picoIdx].duracao)} min)`, {
-        x: M + CW - 3.2, y: yJan + 0.08, w: 3.0, h: 0.24, fontSize: 9.5, color: PAL.warn, bold: true, align: "right",
-      });
-      sl.addChart(prs.ChartType.bar, [
-        { name: "Parado", labels: janData.map((j) => j.slot.slice(0, 2) + "h"), values: janData.map((j, i) => (i === picoIdx ? 0 : Math.round(j.duracao))) },
-        { name: "Pico", labels: janData.map((j) => j.slot.slice(0, 2) + "h"), values: janData.map((j, i) => (i === picoIdx ? Math.round(j.duracao) : 0)) },
-      ], {
-        ...chartBase,
-        x: M + 0.1, y: yJan + 0.32, w: CW - 0.2, h: hJan - 0.36,
-        barDir: "col",
-        barGrouping: "stacked",
-        overlap: 100,
-        barGapWidthPct: 35,
-        chartColors: [PAL.slate, PAL.peak],
-        catAxisLabelFontSize: 8,
-        valAxisLabelFontSize: 7,
-        valAxisLabelFormatCode: "#,##0",
-        showValue: true,
-        dataLabelFontSize: 7,
-        dataLabelColor: "FFFFFF",
-        dataLabelFormatCode: "#,##0;;;",
-      });
-    } else {
-      txt(sl, "Sem paradas com horário de início no período.", { x: M + 0.2, y: yJan + 0.6, w: CW - 0.4, h: 0.4, fontSize: 11, color: PAL.muted, align: "center" });
-    }
-
-    // leitura rápida (canto do card de motivos)
-    if (pareto.length && totPar > 0) {
-      const p0 = pareto[0];
-      txt(sl, `${pct((p0.duracao / totPar) * 100)} do parado`, {
-        x: xPar + wPar - 1.9, y: yCharts + 0.11, w: 1.7, h: 0.24, fontSize: 9, color: PAL.bad, bold: true, align: "right",
-      });
-    }
-
-    addFooter(sl, pagina);
-  };
-
-  maquinas.forEach((m) => slideMaquina(m.nomeExibicao, m.met));
-
-  // ═══════════════════════ RESUMO ═══════════════════════
-  if (maquinas.length > 1) {
-    const linhas = [...maquinas].sort((a, b) => b.met.oeeGlobal - a.met.oeeGlobal || b.met.disponibilidade - a.met.disponibilidade);
-
-    // destaques
-    const porDisp = [...maquinas].sort((a, b) => a.met.disponibilidade - b.met.disponibilidade);
-    const porParado = [...maquinas].sort((a, b) => b.met.tempoParadoMin - a.met.tempoParadoMin);
-    const porProd = [...maquinas].sort((a, b) => b.met.producaoTotalPcs - a.met.producaoTotalPcs);
-    const motivoGeral = geral.paretoParadasData?.[0];
-    const destaques = [
-      { titulo: "Maior tempo parado", valor: porParado[0].nomeExibicao, detalhe: `${nf0(porParado[0].met.tempoParadoMin)} min · ${pct(porParado[0].met.tempoTotalTurnoMin > 0 ? (porParado[0].met.tempoParadoMin / porParado[0].met.tempoTotalTurnoMin) * 100 : 0)} do turno`, cor: PAL.bad },
-      { titulo: "Menor disponibilidade", valor: porDisp[0].nomeExibicao, detalhe: `${pct(porDisp[0].met.disponibilidade)} · meta ${META_KPIS.disponibilidade}%`, cor: PAL.warn },
-      { titulo: "Maior produção", valor: porProd[0].nomeExibicao, detalhe: `${nf0(porProd[0].met.producaoTotalPcs)} un. · ${nf0(porProd[0].met.producaoTotalKg)} kg`, cor: PAL.good },
-      { titulo: "Motivo nº 1 (geral)", valor: motivoGeral ? truncate(motivoGeral.motivo, 34) : "—", detalhe: motivoGeral ? `${nf0(motivoGeral.duracao)} min · ${pct(geral.tempoParadoMin > 0 ? (motivoGeral.duracao / geral.tempoParadoMin) * 100 : 0)} do parado` : "", cor: PAL.accent },
-    ];
-
-    const header = ["Máquina", "OEE", "Disp.", "Perf.", "Qual.", "Produção (un.)", "Parado (min)", "% turno", "Principal motivo"].map((t, i) => ({
-      text: t,
-      options: { bold: true, color: "FFFFFF", fill: { color: PAL.ink }, align: i === 0 || i === 8 ? "left" : "center" },
-    }));
-    const cel = (text, extra = {}) => ({ text, options: { align: "center", ...extra } });
-    const corPct = (v, meta) => ({ color: statusColor(v, meta), bold: true });
-    const body = linhas.map((m, idx) => {
-      const t = m.met;
-      const fill = { color: idx % 2 ? "F8FAFC" : "FFFFFF" };
-      const pctTurno = t.tempoTotalTurnoMin > 0 ? (t.tempoParadoMin / t.tempoTotalTurnoMin) * 100 : 0;
-      return [
-        { text: truncate(m.nomeExibicao, 30), options: { bold: true, fill } },
-        cel(pct(t.oeeGlobal), { ...corPct(t.oeeGlobal, META_KPIS.oeeGlobal), fill }),
-        cel(pct(t.disponibilidade), { ...corPct(t.disponibilidade, META_KPIS.disponibilidade), fill }),
-        cel(pct(t.performance), { ...corPct(t.performance, META_KPIS.performance), fill }),
-        cel(pct(t.qualidade), { ...corPct(t.qualidade, META_KPIS.qualidade), fill }),
-        cel(nf0(t.producaoTotalPcs), { fill }),
-        cel(nf0(t.tempoParadoMin), { fill }),
-        cel(pct(pctTurno), { fill }),
-        { text: truncate(t.paretoParadasData?.[0]?.motivo || "—", 34), options: { color: PAL.muted, fill } },
-      ];
-    });
-    const totalRow = [
-      { text: "Total / geral", options: { bold: true, fill: { color: PAL.accentLt } } },
-      cel(pct(geral.oeeGlobal), { ...corPct(geral.oeeGlobal, META_KPIS.oeeGlobal), fill: { color: PAL.accentLt } }),
-      cel(pct(geral.disponibilidade), { ...corPct(geral.disponibilidade, META_KPIS.disponibilidade), fill: { color: PAL.accentLt } }),
-      cel(pct(geral.performance), { ...corPct(geral.performance, META_KPIS.performance), fill: { color: PAL.accentLt } }),
-      cel(pct(geral.qualidade), { ...corPct(geral.qualidade, META_KPIS.qualidade), fill: { color: PAL.accentLt } }),
-      cel(nf0(geral.producaoTotalPcs), { bold: true, fill: { color: PAL.accentLt } }),
-      cel(nf0(geral.tempoParadoMin), { bold: true, fill: { color: PAL.accentLt } }),
-      cel(pct(geral.tempoTotalTurnoMin > 0 ? (geral.tempoParadoMin / geral.tempoTotalTurnoMin) * 100 : 0), { bold: true, fill: { color: PAL.accentLt } }),
-      { text: truncate(motivoGeral?.motivo || "—", 34), options: { color: PAL.muted, fill: { color: PAL.accentLt } } },
-    ];
-
-    // quebra a tabela em páginas para não estourar o slide
-    const POR_PAGINA = 12;
-    const blocos = [];
-    for (let i = 0; i < body.length; i += POR_PAGINA) blocos.push(body.slice(i, i + POR_PAGINA));
-
-    blocos.forEach((bloco, bi) => {
-      const sl = prs.addSlide();
-      pagina += 1;
-      addHeader(sl, blocos.length > 1 ? `Resumo do período (${bi + 1}/${blocos.length})` : "Resumo do período", periodoLabel);
-
-      let yTab = 0.8;
-      if (bi === 0) {
-        const dW = (CW - 0.2 * 3) / 4;
-        destaques.forEach((d, i) => {
-          const x = M + i * (dW + 0.2);
-          card(sl, x, 0.8, dW, 1.05);
-          sl.addShape(prs.ShapeType.rect, { x, y: 0.8, w: 0.06, h: 1.05, fill: { color: d.cor }, line: { type: "none" } });
-          txt(sl, d.titulo.toUpperCase(), { x: x + 0.22, y: 0.9, w: dW - 0.35, h: 0.2, fontSize: 8, bold: true, color: PAL.muted, charSpacing: 1.2 });
-          txt(sl, truncate(d.valor, 30), { x: x + 0.22, y: 1.12, w: dW - 0.35, h: 0.36, fontSize: 15, bold: true, color: d.cor, fit: "shrink" });
-          txt(sl, d.detalhe, { x: x + 0.22, y: 1.5, w: dW - 0.35, h: 0.22, fontSize: 9, color: PAL.muted });
-        });
-        yTab = 2.05;
-      }
-
-      const rows = [header, ...bloco];
-      if (bi === blocos.length - 1) rows.push(totalRow);
-      const rowH = Math.min(0.36, (6.8 - yTab) / rows.length);
-      sl.addTable(rows, {
-        x: M, y: yTab, w: CW,
-        colW: [2.75, 0.85, 0.85, 0.85, 0.85, 1.3, 1.15, 0.9, 3.13],
-        rowH,
-        fontFace: FONT,
-        fontSize: 10,
-        color: PAL.ink,
-        valign: "middle",
-        border: { type: "solid", color: PAL.faint, pt: 0.5 },
-        margin: [0, 0.08, 0, 0.08],
-      });
-      txt(sl, `Ordenado por OEE. Total = soma das máquinas listadas (turno de cada máquina). Cores: verde = na meta · laranja = até 10 p.p. abaixo · vermelho = mais de 10 p.p. abaixo. Metas: OEE ${META_KPIS.oeeGlobal}% · Disp. ${META_KPIS.disponibilidade}% · Perf. ${META_KPIS.performance}% · Qual. ${META_KPIS.qualidade}%.`, {
-        x: M, y: 6.92, w: CW, h: 0.22, fontSize: 8, color: PAL.muted, italic: true,
-      });
-      addFooter(sl, pagina);
-    });
-  }
-
-  const slugMaq = maquinaId
-    ? `-${normalizeMachineToken(maquinas[0].nomeExibicao).toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
-    : "";
-  return { prs, fileName: `apresentacao-oee${slugMaq}-${startISO}-${endISO}.pptx` };
-};
 
 
 export default function OeeDashboard({
@@ -1342,7 +190,22 @@ export default function OeeDashboard({
   );
   
   // NOVO: Estado para filtro de mÃ¡quina
-  const [maquinaId, setMaquinaId] = useState("");
+  const [setorSel, setSetorSel] = useState("");
+  const [maquinaKey, setMaquinaKey] = useState("");
+  const [accessAtualizadoEm, setAccessAtualizadoEm] = useState("");
+
+  useEffect(() => {
+    let vivo = true;
+    fetch("/data-import/resumo_import_access.json", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (vivo && j?.geradoEm) setAccessAtualizadoEm(j.geradoEm);
+      })
+      .catch(() => {});
+    return () => {
+      vivo = false;
+    };
+  }, []);
 
   // Conferência de apontamento (Access): calendário de máquinas apontadas/não apontadas por dia
   const [conferenciaAberta, setConferenciaAberta] = useState(false);
@@ -1664,62 +527,49 @@ export default function OeeDashboard({
     setRangeEndDraft(endISO);
   };
 
-  const {
-    diasNoPeriodo,
-    oeeGlobal,
-    disponibilidade,
-    performance,
-    qualidade,
-    tempoTotalTurnoMin,
-    tempoParadoMin,
-    tempoRodandoMin,
-    producaoTotalPcs,
-    producaoTotalKg,
-    producaoTotalRefugoRetrabalho,
-    dailyProductionData,
-    paretoParadasData,
-    previousSnapshot,
-    principalParada,
-    coberturaParetoTop2,
-    ganhoPotencialKg,
-    janelaCriticaData,
-    janelaCriticaPrincipal,
-  } = useMemo(
+  const estrutura = useMemo(
+    () =>
+      montarEstrutura({
+        historicoProducaoReal: Array.isArray(historicoProducaoReal) ? historicoProducaoReal : [],
+        historicoParadas: Array.isArray(historicoParadas) ? historicoParadas : [],
+        maquinasExtras: Array.isArray(maquinasExtras) ? maquinasExtras : [],
+      }),
+    [historicoProducaoReal, historicoParadas, maquinasExtras]
+  );
+  const maquinaSel = estrutura.maquinas.find((m) => m.key === maquinaKey) || null;
+  const maquinasDoSetor = estrutura.maquinas.filter((m) => !setorSel || m.setor === setorSel);
+
+  const metricas = useMemo(
     () =>
       computeOeeMetrics({
-        rangeStart,
-        rangeEnd,
-        dataInicioInd,
-        dataFimInd,
-        historicoProducaoReal,
-        historicoParadas,
+        historicoProducaoReal: Array.isArray(historicoProducaoReal) ? historicoProducaoReal : [],
+        historicoParadas: Array.isArray(historicoParadas) ? historicoParadas : [],
+        estrutura,
+        inicioISO: normalizeISODateInput(rangeStart || dataInicioInd || todayISO()),
+        fimISO: normalizeISODateInput(rangeEnd || dataFimInd || todayISO()),
+        filtro: { setor: setorSel, maquinaKey },
+        velocidadeMpm,
         capacidadeDiaria,
         turnoHoras,
-        velocidadeMpm,
-        maquinaId,
-        maquinasDisponiveis,
       }),
-    [
-    rangeStart,
-    rangeEnd,
-    dataInicioInd,
-    dataFimInd,
-    historicoProducaoReal,
-    historicoParadas,
-    capacidadeDiaria,
-    turnoHoras,
-    velocidadeMpm,
-    maquinaId, // IMPORTANTE: Recalcula tudo quando troca a mÃ¡quina
-    maquinasDisponiveis
-  ]);
+    [historicoProducaoReal, historicoParadas, estrutura, rangeStart, rangeEnd, dataInicioInd, dataFimInd, setorSel, maquinaKey, velocidadeMpm, capacidadeDiaria, turnoHoras]
+  );
+  const { total, anterior } = metricas;
+  const notaPerformance =
+    total.basePerformance === "metros"
+      ? `base ${velocidadeMpm} m/min (perfiladeiras de telha)`
+      : total.basePerformance === "kg"
+      ? "base capacidade em kg/dia"
+      : "sem cadência padrão cadastrada para estes equipamentos";
 
-  const metricLabel =
-    metricMode === "pieces" ? "Peças produzidas" : "Peso produzido (kg)";
-  const metricKey = metricMode === "pieces" ? "pieces" : "weightKg";
-  const deltaOee = oeeGlobal - Number(previousSnapshot?.oeeGlobal || 0);
-  const deltaDisp = disponibilidade - Number(previousSnapshot?.disponibilidade || 0);
-  const deltaPerf = performance - Number(previousSnapshot?.performance || 0);
-  const deltaQual = qualidade - Number(previousSnapshot?.qualidade || 0);
+  const selecionarSetor = (setor) => {
+    setSetorSel(setor);
+    if (maquinaSel && setor && maquinaSel.setor !== setor) setMaquinaKey("");
+  };
+  const selecionarMaquina = (key, setor) => {
+    setMaquinaKey(key);
+    if (key && setor) setSetorSel(setor);
+  };
 
   const parseHoraParaMin = (hhmm) => {
     if (!hhmm || !String(hhmm).includes(":")) return null;
@@ -1867,10 +717,14 @@ export default function OeeDashboard({
       const d = new Date(`${iso}T00:00:00`);
       if (d < startDate || d > endDate) return false;
       if (!ORIGENS_PARADAS_CSV.has(String(p.origem || "").toUpperCase())) return false;
-      const cod = String(p.codMotivo || p.motivoCodigo || "").toUpperCase();
-      if (cod === "TU001") return false;
+      // Só perdas (indisponibilidade e regulagem), como na tela.
+      if (!CATEGORIAS[categoriaApontamento(p)]?.perda) return false;
       const maqKey = normalizeMachineToken(String(p.maquinaId || p.maquinaNorm || p.maquina || ""));
-      return !maquinasInativasKeys.has(maqKey);
+      if (maquinasInativasKeys.has(maqKey)) return false;
+      const m = estrutura.maquinaDoItem(p);
+      if (maquinaKey && m?.key !== maquinaKey) return false;
+      if (setorSel && m?.setor !== setorSel) return false;
+      return true;
     });
 
     const getDurMin = (p) => {
@@ -2195,583 +1049,251 @@ export default function OeeDashboard({
     const PptxGenJS = (await import("pptxgenjs")).default;
     const resultado = await montarApresentacaoOee({
       PptxGenJS,
-      rangeStart,
-      rangeEnd,
-      dataInicioInd,
-      dataFimInd,
-      historicoProducaoReal,
-      historicoParadas,
+      historicoProducaoReal: Array.isArray(historicoProducaoReal) ? historicoProducaoReal : [],
+      historicoParadas: Array.isArray(historicoParadas) ? historicoParadas : [],
+      estrutura,
+      inicioISO: metricas.inicioISO,
+      fimISO: metricas.fimISO,
+      filtro: { setor: setorSel, maquinaKey },
+      velocidadeMpm,
       capacidadeDiaria,
       turnoHoras,
-      velocidadeMpm,
-      maquinaId,
-      maquinasDisponiveis,
+      atualizadoEm: accessAtualizadoEm,
     });
     if (!resultado) {
-      window.alert("Nenhuma máquina com produção ou parada no período selecionado.");
+      window.alert("Nenhum apontamento no período e filtro selecionados.");
       return;
     }
     await resultado.prs.writeFile({ fileName: resultado.fileName });
   };
 
-  // --- LABEL CUSTOMIZADO (BARRAS) ---
-  const renderProdLabel = (props) => {
-    const { x, y, width, height, value, payload } = props;
-    if (!value) return null;
-    const display = value.toLocaleString("pt-BR");
-    const isSelected =
-      selectedDayISO &&
-      payload?.date &&
-      normalizeISODateInput(payload.date) === selectedDayISO;
-    const labelY = isSelected ? y + height / 2 + 4 : y - 4;
-    const labelFill = isSelected ? "#0f172a" : "#334155";
-    return (
-      <text
-        x={x + width / 2}
-        y={labelY}
-        textAnchor="middle"
-        fill={labelFill}
-        fontSize={10}
-        fontWeight={isSelected ? 800 : 400}
-      >
-        {display}
-      </text>
-    );
-  };
 
-  // --- LABEL CUSTOMIZADO (PARETO) ---
-  const renderParetoLabel = (props) => {
-    const { x, y, width, height, value } = props;
-    if (!value) return null;
-    return (
-      <text
-        x={x + width + 5} 
-        y={y + height / 2 + 3}
-        textAnchor="start"
-        fill="#334155"
-        fontSize={10}
-        fontWeight="bold"
-      >
-        {`${value}m`}
-      </text>
-    );
-  };
+  const presets = [
+    { valor: "today", rotulo: "Hoje" },
+    { valor: "7d", rotulo: "7 dias" },
+    { valor: "month", rotulo: "Mês" },
+    { valor: "year", rotulo: "Ano" },
+  ];
+  const atualizadoTxt = accessAtualizadoEm
+    ? new Date(accessAtualizadoEm).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : "";
+  const escopoTxt = maquinaSel ? maquinaSel.nome : setorSel ? `Setor ${setorSel}` : "Todos os setores";
+  const semDados = total.apontadoMin === 0 && total.pecas === 0;
+  const inputData =
+    "w-[6.75rem] bg-white border border-slate-300 hover:border-slate-400 rounded-md px-2 py-1 text-[13px] text-slate-900 tabular-nums outline-none focus:border-[#0C2D69] focus:ring-2 focus:ring-[#0C2D69]/15 transition-colors";
+  const botaoSec =
+    "inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 bg-white text-[13px] font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-400 active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#0C2D69] transition-colors";
 
   return (
     <>
-    <div className="flex-1 bg-slate-50 p-8 overflow-y-auto">
-      {/* HEADER */}
-      <header className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between mb-8">
-        
-        {/* TITULO + SELETOR MÃQUINA (JUNTOS) */}
-        <div className="flex flex-col md:flex-row gap-4 items-start md:items-center">
-            <div>
-                <h1 className="text-3xl font-bold flex items-center gap-3 text-slate-900">
-                    <Activity className="text-indigo-600" size={30} />
-                    Dashboard OEE
-                </h1>
-                <p className="text-xs text-slate-500 mt-1">
-                    Análise de performance industrial
-                </p>
+    <div className="flex-1 overflow-y-auto bg-[#F4F6F9] text-slate-900 selection:bg-[#0C2D69]/15">
+      {/* CABEÇALHO */}
+      <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200">
+        <div className="max-w-[1600px] mx-auto px-6 py-3 flex flex-wrap items-center gap-x-6 gap-y-3">
+          <div className="flex items-center gap-4 min-w-0">
+            <img src="/brand/metalosa-logo.png" alt="Metalosa" className="h-6 w-auto shrink-0" />
+            <div className="h-7 w-px bg-slate-200" aria-hidden />
+            <div className="min-w-0">
+              <h1 className="text-[17px] font-semibold leading-tight text-slate-900">Eficiência dos equipamentos (OEE)</h1>
+              <p className="text-[12px] text-slate-500 leading-tight">
+                {escopoTxt} · {formatDateBR(metricas.inicioISO)} a {formatDateBR(metricas.fimISO)}
+                {atualizadoTxt && <> · Access atualizado {atualizadoTxt}</>}
+              </p>
             </div>
-
-            {/* SELETOR DE MÃQUINA (Aqui do lado, como pediu) */}
-            <div className="flex items-center gap-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg">
-                <Filter size={14} className="text-indigo-600" />
-                <select 
-                    value={maquinaId}
-                    onChange={(e) => setMaquinaId(e.target.value)}
-                    className="bg-transparent text-slate-900 text-sm font-medium outline-none cursor-pointer min-w-[140px]"
-                >
-                    <option value="" className="bg-white">Todas as Máquinas</option>
-                    {maquinasDisponiveis.map(m => {
-                        const val = m.maquinaId || m.id || m.nomeExibicao;
-                        return (
-                          <option key={val} value={val} className="bg-white">
-                              {m.nomeExibicao}
-                          </option>
-                        );
-                    })}
-                </select>
-            </div>
-        </div>
-
-        {/* CONTROLES DE DATA (DIREITA) */}
-        <div className="flex flex-col gap-3 items-stretch md:items-end">
-          
-          {/* BOTÃ•ES DE ATALHO (PRESETS) - MANTIDOS */}
-          <div className="inline-flex rounded-full bg-slate-100 border border-slate-200 text-[11px] overflow-hidden self-end">
-            <button
-              onClick={() => handlePreset("today")}
-              className={`px-3 py-1.5 ${
-                preset === "today"
-                  ? "bg-indigo-600 text-white font-semibold"
-                  : "text-slate-600 hover:bg-white hover:shadow-sm"
-              }`}
-            >
-              Hoje
-            </button>
-            <button
-              onClick={() => handlePreset("7d")}
-              className={`px-3 py-1.5 ${
-                preset === "7d"
-                  ? "bg-indigo-600 text-white font-semibold"
-                  : "text-slate-600 hover:bg-white hover:shadow-sm"
-              }`}
-            >
-              7 Dias
-            </button>
-            <button
-              onClick={() => handlePreset("month")}
-              className={`px-3 py-1.5 ${
-                preset === "month"
-                  ? "bg-indigo-600 text-white font-semibold"
-                  : "text-slate-600 hover:bg-white hover:shadow-sm"
-              }`}
-            >
-              Mês
-            </button>
-            <button
-              onClick={() => handlePreset("year")}
-              className={`px-3 py-1.5 ${
-                preset === "year"
-                  ? "bg-indigo-600 text-white font-semibold"
-                  : "text-slate-600 hover:bg-white hover:shadow-sm"
-              }`}
-            >
-              Ano
-            </button>
           </div>
 
-          <div className="flex items-center gap-2 bg-white border border-slate-200 px-3 py-1.5 rounded-lg self-end">
-            <span className="text-[10px] text-slate-500 uppercase tracking-[0.18em] font-semibold">
-              Velocidade
-            </span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Segmentado rotulo="Período rápido" opcoes={presets} valor={preset} onChange={handlePreset} />
+            <div className="flex items-center gap-1.5">
+              <label className="sr-only" htmlFor="oee-de">Data inicial</label>
+              <input
+                id="oee-de"
+                type="text"
+                inputMode="numeric"
+                placeholder="DD/MM/AAAA"
+                value={rangeStartDraft || ""}
+                onChange={(e) => {
+                  setRangeStartDraft(e.target.value);
+                  if (ISO_DATE_RE.test(e.target.value)) lastValidStartRef.current = e.target.value;
+                  setPreset("custom");
+                }}
+                onBlur={() => {
+                  const n = normalizeISODateInput(rangeStartDraft);
+                  if (!ISO_DATE_RE.test(n)) setRangeStartDraft(formatDateBR(lastValidStartRef.current || ""));
+                  else {
+                    lastValidStartRef.current = n;
+                    setRangeStartDraft(formatDateBR(n));
+                  }
+                }}
+                className={inputData}
+              />
+              <span className="text-[12px] text-slate-500">a</span>
+              <label className="sr-only" htmlFor="oee-ate">Data final</label>
+              <input
+                id="oee-ate"
+                type="text"
+                inputMode="numeric"
+                placeholder="DD/MM/AAAA"
+                value={rangeEndDraft || ""}
+                onChange={(e) => {
+                  setRangeEndDraft(e.target.value);
+                  if (ISO_DATE_RE.test(e.target.value)) lastValidEndRef.current = e.target.value;
+                  setPreset("custom");
+                }}
+                onBlur={() => {
+                  const n = normalizeISODateInput(rangeEndDraft);
+                  if (!ISO_DATE_RE.test(n)) setRangeEndDraft(formatDateBR(lastValidEndRef.current || ""));
+                  else {
+                    lastValidEndRef.current = n;
+                    setRangeEndDraft(formatDateBR(n));
+                  }
+                }}
+                className={inputData}
+              />
+            </div>
+            <div className="h-6 w-px bg-slate-200 mx-1 hidden md:block" aria-hidden />
+            <button type="button" onClick={() => setConferenciaAberta(true)} className={botaoSec} title="Ver quais máquinas foram apontadas no Access, por dia">
+              <ClipboardCheck size={15} aria-hidden /> Conferência
+            </button>
+            <button type="button" onClick={gerarRelatorioPDF} className={botaoSec} title="Baixar relatório PDF de paradas por máquina">
+              <FileDown size={15} aria-hidden /> PDF
+            </button>
+            <button
+              type="button"
+              onClick={gerarApresentacaoPPTX}
+              className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-[#0C2D69] text-[13px] font-semibold text-white hover:bg-[#0A2456] active:bg-[#081d46] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0C2D69] transition-colors"
+              title="Baixar apresentação PowerPoint"
+            >
+              <FileDown size={15} aria-hidden /> Apresentação
+            </button>
+          </div>
+        </div>
+
+        {/* FILTRO SETOR → EQUIPAMENTO */}
+        <div className="max-w-[1600px] mx-auto px-6 pb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
+            <span className="text-[12px] font-medium text-slate-500 shrink-0">Setor</span>
+            <Segmentado
+              rotulo="Setor"
+              opcoes={[{ valor: "", rotulo: "Todos" }, ...estrutura.setores.map((s) => ({ valor: s, rotulo: s }))]}
+              valor={setorSel}
+              onChange={selecionarSetor}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <label htmlFor="oee-equip" className="text-[12px] font-medium text-slate-500">Equipamento</label>
+            <select
+              id="oee-equip"
+              value={maquinaKey}
+              onChange={(e) => {
+                const m = estrutura.maquinas.find((x) => x.key === e.target.value);
+                selecionarMaquina(e.target.value, m?.setor);
+              }}
+              className="h-8 bg-white border border-slate-300 hover:border-slate-400 rounded-md pl-2 pr-7 text-[13px] text-slate-900 outline-none focus:border-[#0C2D69] focus:ring-2 focus:ring-[#0C2D69]/15 min-w-[14rem]"
+            >
+              <option value="">{setorSel ? `Todos de ${setorSel}` : "Todos os equipamentos"}</option>
+              {maquinasDoSetor.map((m) => (
+                <option key={m.key} value={m.key}>
+                  {setorSel ? m.nome : `${m.nome} — ${m.setor}`}
+                </option>
+              ))}
+            </select>
+          </div>
+          {selectedDayISO && (
+            <button type="button" onClick={() => handleSelectDay({ date: selectedDayISO })} className={botaoSec} title="Voltar ao período anterior">
+              Dia {formatDateBR(selectedDayISO)} <X size={14} aria-hidden />
+            </button>
+          )}
+          <div className="ml-auto flex items-center gap-2 text-[12px] text-slate-500">
+            <label htmlFor="oee-vel">Velocidade padrão das telhas</label>
             <input
+              id="oee-vel"
               type="number"
               min="1"
               step="0.1"
               value={velocidadeDraft}
               onChange={(e) => setVelocidadeDraft(e.target.value)}
+              onBlur={applyVelocidade}
               onKeyDown={(e) => {
                 if (e.key === "Enter") applyVelocidade();
               }}
-              className="w-16 bg-transparent text-slate-900 text-sm font-medium outline-none text-right"
+              className="w-16 h-7 bg-white border border-slate-300 rounded-md px-2 text-right text-[13px] text-slate-900 tabular-nums outline-none focus:border-[#0C2D69] focus:ring-2 focus:ring-[#0C2D69]/15"
             />
-            <span className="text-slate-500 text-[11px]">m/min</span>
-            <button
-              onClick={applyVelocidade}
-              className="px-2 py-1 text-[10px] rounded bg-indigo-600 text-white font-semibold hover:bg-indigo-500"
-            >
-              Aplicar
-            </button>
+            <span>m/min</span>
           </div>
-
-          {/* INPUTS DE DATA (VISUAL MELHORADO) */}
-          <div className="flex items-center gap-3 bg-white px-4 py-2 rounded-2xl border border-slate-200 text-xs shadow-sm">
-            <CalendarDays className="text-slate-500" size={16} />
-            <div className="flex flex-col gap-1">
-              <span className="text-[10px] text-slate-500 uppercase tracking-[0.16em]">
-                Período Selecionado
-              </span>
-              <div className="flex gap-2 items-center">
-                <input
-                  type="text"
-                  inputMode="text"
-                  placeholder="DD/MM/AAAA"
-                  value={rangeStartDraft || ""}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setRangeStartDraft(next);
-                    if (ISO_DATE_RE.test(next)) {
-                      lastValidStartRef.current = next;
-                    }
-                    setPreset("custom");
-                  }}
-                  onBlur={() => {
-                    const normalized = normalizeISODateInput(rangeStartDraft);
-                    if (!ISO_DATE_RE.test(normalized)) {
-                      const fallback = lastValidStartRef.current || "";
-                      setRangeStartDraft(formatDateBR(fallback));
-                    } else {
-                      lastValidStartRef.current = normalized;
-                      setRangeStartDraft(formatDateBR(normalized));
-                    }
-                  }}
-                  className="bg-transparent border border-slate-300 hover:border-slate-400 rounded px-2 py-1 text-xs text-slate-900 outline-none transition-colors"
-                />
-                <span className="text-slate-500 text-[10px]">até</span>
-                <input
-                  type="text"
-                  inputMode="text"
-                  placeholder="DD/MM/AAAA"
-                  value={rangeEndDraft || ""}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setRangeEndDraft(next);
-                    if (ISO_DATE_RE.test(next)) {
-                      lastValidEndRef.current = next;
-                    }
-                    setPreset("custom");
-                  }}
-                  onBlur={() => {
-                    const normalized = normalizeISODateInput(rangeEndDraft);
-                    if (!ISO_DATE_RE.test(normalized)) {
-                      const fallback = lastValidEndRef.current || "";
-                      setRangeEndDraft(formatDateBR(fallback));
-                    } else {
-                      lastValidEndRef.current = normalized;
-                      setRangeEndDraft(formatDateBR(normalized));
-                    }
-                  }}
-                  className="bg-transparent border border-slate-300 hover:border-slate-400 rounded px-2 py-1 text-xs text-slate-900 outline-none transition-colors"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* BOTÕES DE EXPORTAÇÃO */}
-          <div className="flex items-center gap-2 self-end">
-            <button
-              onClick={() => setConferenciaAberta(true)}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-700 text-sm font-semibold transition-all active:scale-95"
-              title="Conferir quais máquinas foram apontadas no Access, por dia"
-            >
-              <ClipboardCheck size={15} />
-              Conferência
-            </button>
-            <button
-              onClick={gerarRelatorioPDF}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-rose-600 to-red-500 hover:from-rose-500 hover:to-red-400 text-white text-sm font-semibold shadow-lg shadow-red-900/40 transition-all active:scale-95"
-              title="Baixar relatório PDF de paradas por máquina"
-            >
-              <FileDown size={15} />
-              PDF
-            </button>
-            <button
-              onClick={gerarApresentacaoPPTX}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-sm font-semibold shadow-lg shadow-indigo-900/40 transition-all active:scale-95"
-              title="Baixar apresentação PowerPoint para diretoria"
-            >
-              <FileDown size={15} />
-              Apresentação
-            </button>
-          </div>
-
         </div>
       </header>
 
-      {/* GAUGES */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-5 mb-6">
-        <GaugeCard
-          label="OEE Global"
-          value={oeeGlobal}
-          target={META_KPIS.oeeGlobal}
-          trend={formatTrend(deltaOee)}
-          helper="Reflete disponibilidade real"
-        />
-        <GaugeCard
-          label="Disponibilidade"
-          value={disponibilidade}
-          target={META_KPIS.disponibilidade}
-          trend={formatTrend(deltaDisp)}
-          helper={`${tempoRodandoMin.toFixed(0)} min produzindo`}
-        />
-        <GaugeCard
-          label="Performance"
-          value={performance}
-          target={META_KPIS.performance}
-          trend={formatTrend(deltaPerf)}
-          helper={`Base ${velocidadeMpm} m/min`}
-        />
-        <GaugeCard
-          label="Qualidade"
-          value={qualidade}
-          target={META_KPIS.qualidade}
-          trend={formatTrend(deltaQual)}
-          helper={
-            producaoTotalRefugoRetrabalho > 0
-              ? `${producaoTotalRefugoRetrabalho.toFixed(0)} pçs refugo/retrabalho`
-              : "Sem refugo/retrabalho no período"
-          }
-        />
-      </div>
+      <main className="max-w-[1600px] mx-auto px-6 py-5 flex flex-col gap-5">
+        <AlertasDados alertas={metricas.alertas} />
 
-      {/* RESUMO NUMÃ‰RICO */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-5 mb-4">
-        <StatCard
-          icon={BarChart3}
-          label="Produção (período)"
-          value={`${producaoTotalPcs.toLocaleString("pt-BR")} un.`}
-          helper={
-            producaoTotalKg > 0
-              ? `${producaoTotalKg.toLocaleString("pt-BR", {
-                  maximumFractionDigits: 1,
-                })} kg estimados`
-              : "Peso estimado n/d"
-          }
-        />
-        <StatCard
-          icon={AlertOctagon}
-          label="Tempo parado"
-          value={`${tempoParadoMin.toFixed(0)} min`}
-          helper={`Exclui horário de almoço/produção`}
-        />
-        <StatCard
-          icon={Clock}
-          label="Tempo total de turno"
-          value={`${tempoTotalTurnoMin.toFixed(0)} min`}
-          helper={`${turnoHoras}h × ${diasNoPeriodo || 0} dia(s)`}
-        />
-        <StatCard
-          icon={Flame}
-          label="Janela crítica"
-          value={`${janelaCriticaPrincipal.slot}`}
-          helper={`${janelaCriticaPrincipal.duracao.toFixed(0)} min em ${janelaCriticaPrincipal.ocorrencias} parada(s)`}
-        />
-      </div>
-
-      {/* OBSERVAÃ‡ÃƒO */}
-      <div className="flex items-start gap-2 text-[11px] text-slate-500 mb-6">
-        <AlertCircle size={14} className="mt-[2px] text-amber-600" />
-        <p>
-          <span className="font-semibold text-emerald-600">Nota:</span> Ao filtrar por máquina, a produção pode aparecer zerada se os registros antigos não tiverem o campo de máquina preenchido.
-        </p>
-      </div>
-
-      {/* GRÃFICOS */}
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        {/* PRODUÃ‡ÃƒO DIÃRIA */}
-        <div className="xl:col-span-2 bg-white border border-slate-200 rounded-2xl p-5">
-          <div className="flex justify-between items-center mb-4">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                <TrendingUp size={18} className="text-emerald-600" />
-                Produção diária
-              </h2>
+        {semDados ? (
+          <Painel>
+            <div className="py-16 text-center">
+              <p className="text-[15px] font-semibold text-slate-900">Nenhum apontamento neste período e filtro.</p>
+              <p className="mt-1 text-[13px] text-slate-500">
+                Amplie o período ou escolha outro setor. A tendência das últimas semanas continua abaixo.
+              </p>
             </div>
-            {selectedDayISO ? (
-              <button
-                type="button"
-                onClick={() => handleSelectDay({ date: selectedDayISO })}
-                className="text-[11px] px-2 py-1 rounded-full border border-emerald-500/40 text-emerald-600 bg-emerald-500/10 hover:bg-emerald-500/20"
-                title="Limpar filtro do dia"
-              >
-                Dia {formatDateBR(selectedDayISO)}
-              </button>
-            ) : null}
-            <div className="inline-flex rounded-full bg-slate-100 border border-slate-200 text-[11px] overflow-hidden">
-              <button
-                onClick={() => setMetricMode("pieces")}
-                className={`px-3 py-1.5 ${
-                  metricMode === "pieces"
-                    ? "bg-indigo-600 text-white font-semibold"
-                    : "text-slate-600 hover:bg-white hover:shadow-sm"
-                }`}
-              >
-                Peças
-              </button>
-              <button
-                onClick={() => setMetricMode("weight")}
-                className={`px-3 py-1.5 ${
-                  metricMode === "weight"
-                    ? "bg-indigo-600 text-white font-semibold"
-                    : "text-slate-600 hover:bg-white hover:shadow-sm"
-                }`}
-              >
-                Peso (kg)
-              </button>
-            </div>
-          </div>
+          </Painel>
+        ) : (
+          <FaixaIndicadores total={total} anterior={anterior} notaPerformance={notaPerformance} />
+        )}
 
-          <div className="h-72">
-            <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={200}>
-              <BarChart data={dailyProductionData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="label" stroke="#64748b" />
-                <YAxis stroke="#64748b" />
-                <Tooltip
-                  content={({ active, payload, label }) => {
-                    if (!active || !payload || !payload.length) return null;
-                    const point = payload[0]?.payload || {};
-                    const pesoText = `${Number(point.weightKg || 0).toLocaleString("pt-BR")} kg`;
-                    const pecasText = `${Number(point.pieces || 0).toLocaleString("pt-BR")} un.`;
-                    const destaqueLabel = metricMode === "pieces" ? "Peças produzidas" : "Peso produzido";
-                    const destaqueValue = metricMode === "pieces" ? pecasText : pesoText;
+        <Tendencia semanas={metricas.tendencia} />
 
-                    return (
-                      <div className="bg-white border border-slate-300 rounded-lg shadow-xl p-3 min-w-[220px]">
-                        <div className="text-[11px] text-slate-500 mb-2 border-b border-slate-200 pb-1">
-                          {label}
-                        </div>
-                        <div className="text-sm text-slate-700 font-semibold mb-2">
-                          {destaqueLabel}: <span className="text-emerald-600">{destaqueValue}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 mb-2">
-                          {metricMode === "pieces" ? "Peso" : "Peças"}:{" "}
-                          <span className="text-emerald-600">
-                            {metricMode === "pieces" ? pesoText : pecasText}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-3 gap-2 text-[11px] text-slate-500">
-                          <div>
-                            <div className="uppercase text-[10px] text-slate-500">Perf</div>
-                            <div className="text-emerald-600 font-semibold">
-                              {Number(payload[0]?.payload?.performanceDia || 0).toFixed(1)}%
-                            </div>
-                          </div>
-                          <div>
-                            <div className="uppercase text-[10px] text-slate-500">Disp</div>
-                            <div className="text-sky-300 font-semibold">
-                              {Number(payload[0]?.payload?.disponibilidadeDia || 0).toFixed(1)}%
-                            </div>
-                          </div>
-                          <div>
-                            <div className="uppercase text-[10px] text-slate-500">Qual</div>
-                            <div className="text-pink-600 font-semibold">
-                              {Number(payload[0]?.payload?.qualidadeDia || 0).toFixed(1)}%
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }}
-                />
-                <Legend />
-                <Bar
-                  dataKey={metricKey}
-                  name={metricLabel}
-                  fill="#22c55e"
-                  radius={[4, 4, 0, 0]}
-                  onClick={(data) => handleSelectDay(data?.payload)}
-                >
-                  {dailyProductionData.map((entry) => (
-                    <Cell
-                      key={`cell-${entry.date}`}
-                      fill="#22c55e"
-                      fillOpacity={
-                        selectedDayISO && entry.date !== selectedDayISO ? 0.35 : 1
-                      }
-                    />
-                  ))}
-                  <LabelList content={renderProdLabel} />
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+        <RankingSetores
+          porSetor={metricas.porSetor}
+          porMaquina={metricas.porMaquina}
+          selecionada={maquinaKey}
+          onSelecionar={selecionarMaquina}
+        />
+
+        <div className="grid grid-cols-1 xl:grid-cols-5 gap-5 items-start">
+          <Painel
+            className="xl:col-span-3"
+            titulo="Por que parou"
+            descricao={`Perdas de disponibilidade (indisponibilidade e regulagem): ${horas(total.perdasMin)} no período. Clique num motivo para ver os apontamentos.`}
+          >
+            <MotivosPerda
+              pareto={metricas.pareto}
+              totalPerdas={total.perdasMin}
+              onAbrir={(p) => setParetoModal({ motivo: p.motivo, registros: p.registros || [] })}
+            />
+          </Painel>
+          <Painel className="xl:col-span-2" titulo="Para onde foi o tempo" descricao={`${horas(total.apontadoMin)} apontadas no Access, pela categoria de cada apontamento.`}>
+            <ComposicaoTempo total={total} />
+          </Painel>
         </div>
 
-        {/* PARETO DE PARADAS (TOP 5) */}
-        <div className="bg-white border border-slate-200 rounded-2xl p-5">
-          <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2 mb-4">
-            <AlertOctagon size={18} className="text-red-600" />
-            Top 5 motivos de parada
-          </h2>
-          <div className="h-72">
-            {paretoParadasData.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-sm text-slate-500">
-                Sem paradas no período/filtro
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={200}>
-                <BarChart
-                  data={paretoParadasData}
-                  layout="vertical"
-                  margin={{ top: 10, right: 30, left: 10, bottom: 10 }}
-                >
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    horizontal={false}
-                    stroke="#e2e8f0"
-                  />
-                  <XAxis type="number" stroke="#64748b" hide />
-                  <YAxis
-                    type="category"
-                    dataKey="motivo"
-                    stroke="#64748b"
-                    width={140}
-                    fontSize={10}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#020617",
-                      border: "1px solid #3f3f46",
-                      fontSize: 12,
-                    }}
-                    labelStyle={{ color: "#e4e4e7" }}
-                    formatter={(value) => [`${value} min`, "Duração"]}
-                  />
-                  <Bar
-                    dataKey="duracao"
-                    name="Duração (min)"
-                    fill="#ef4444"
-                    radius={[0, 4, 4, 0]}
-                    barSize={30}
-                    style={{ cursor: "pointer" }}
-                    onClick={(data) => setParetoModal({ motivo: data.motivo, registros: data.registros || [] })}
-                  >
-                    <LabelList content={renderParetoLabel} />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-          <p className="text-[10px] text-slate-500 mt-2">
-            *Clique em uma barra para ver os registros. Motivos que mais impactam a disponibilidade.
-          </p>
+        <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+          <Painel
+            className="xl:col-span-3"
+            titulo="Produção por dia"
+            descricao="Barras: produção. Linha: disponibilidade do dia. Clique num dia para focar nele."
+            acao={
+              <Segmentado
+                rotulo="Unidade da produção"
+                opcoes={[
+                  { valor: "pieces", rotulo: "Peças" },
+                  { valor: "weight", rotulo: "Peso (kg)" },
+                ]}
+                valor={metricMode}
+                onChange={setMetricMode}
+              />
+            }
+          >
+            <ProducaoDiaria diario={metricas.diario} modo={metricMode} diaSelecionado={selectedDayISO} onDia={handleSelectDay} />
+          </Painel>
+          <Painel
+            className="xl:col-span-2"
+            titulo="Horário das perdas"
+            descricao={metricas.janelaPico.duracao > 0 ? `Pico às ${metricas.janelaPico.slot}: ${horas(metricas.janelaPico.duracao)} em ${metricas.janelaPico.ocorrencias} apontamento(s).` : "Hora de início dos apontamentos de perda."}
+          >
+            <JanelaHoraria janela={metricas.janela} pico={metricas.janelaPico} />
+          </Painel>
         </div>
-
-        <div className="xl:col-span-3 bg-white border border-slate-200 rounded-2xl p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-              <Clock size={18} className="text-amber-600" />
-              Janela crítica por horário
-            </h2>
-            <span className="text-xs text-slate-500">
-              Pico: {janelaCriticaPrincipal.slot} ({janelaCriticaPrincipal.duracao.toFixed(0)} min)
-            </span>
-          </div>
-
-          <div className="h-56">
-            {janelaCriticaData.every((p) => Number(p.duracao || 0) === 0) ? (
-              <div className="h-full flex items-center justify-center text-sm text-slate-500">
-                Sem paradas com horário válido no período.
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%" minWidth={200} minHeight={200}>
-                <BarChart data={janelaCriticaData} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="slot" stroke="#64748b" interval={2} fontSize={10} />
-                  <YAxis stroke="#64748b" />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#020617",
-                      border: "1px solid #3f3f46",
-                      fontSize: 12,
-                    }}
-                    labelStyle={{ color: "#e4e4e7" }}
-                    formatter={(value, key, payload) => {
-                      if (key === "duracao") return [`${value} min`, "Paradas"];
-                      return [value, payload?.name || key];
-                    }}
-                  />
-                  <Bar dataKey="duracao" name="Paradas (min)" radius={[4, 4, 0, 0]}>
-                    {janelaCriticaData.map((entry) => (
-                      <Cell
-                        key={`janela-${entry.slot}`}
-                        fill={entry.slot === janelaCriticaPrincipal.slot ? "#f59e0b" : "#334155"}
-                      />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-          <p className="text-[10px] text-slate-500 mt-2">
-            *Acima mostra em quais horas do dia as paradas mais concentraram minutos.
-          </p>
-        </div>
-      </div>
+      </main>
     </div>
 
       {/* MODAL CONFERÊNCIA DE APONTAMENTO */}

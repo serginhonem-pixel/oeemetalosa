@@ -1642,6 +1642,10 @@ const loadAccessOeeFromCsv = async () => {
         maquinaId: resolveMachineId(maquinaNome),
         maquina: maquinaNome,
         maquinaNome,
+        setor: String(row.SETOR || row.setor || "").trim(),
+        turno: String(row.TURNO || row.turno || "").trim(),
+        operacao: String(row.OPERACAO || row.operacao || "").trim(),
+        responsavel: String(row.RESPONSAVEL || row.responsavel || "").trim(),
         origem: "ACCESS_IMPORT",
       };
     })
@@ -1655,7 +1659,15 @@ const loadAccessOeeFromCsv = async () => {
       const codMotivo = String(row.COD_MOTIVO || row.codMotivo || row.CODIGO || "").trim();
       if (!data || !codMotivo) return null;
       const maquinaNome = String(row.MAQUINA || row.maquina || "").trim();
-      const duracao = Math.max(0, toMinFromHHmm(fim) - toMinFromHHmm(inicio));
+      // Fim antes do início: se começou à noite (>= 17h) e terminou de
+      // madrugada (<= 8h), atravessou a meia-noite; senão é horário digitado
+      // invertido no Access (ex.: 15:44 -> 15:40) e conta a diferença real.
+      const iniMin = toMinFromHHmm(inicio);
+      const fimMin = toMinFromHHmm(fim);
+      const diffMin = fimMin - iniMin;
+      const viradaNoite = diffMin < 0 && iniMin >= 17 * 60 && fimMin <= 8 * 60;
+      const horarioInvertido = diffMin < 0 && !viradaNoite;
+      const duracao = viradaNoite ? diffMin + 1440 : Math.abs(diffMin);
       return {
         id: `acc_par_${data}_${codMotivo}_${duracao}_${inicio}_${fim}_${idx}`.replace(/[^a-zA-Z0-9_\-]/g, ""),
         data,
@@ -1668,12 +1680,17 @@ const loadAccessOeeFromCsv = async () => {
         horaFim: fim,
         duracao,
         duracaoMinutos: duracao,
+        horarioInvertido,
         codMotivo,
         motivoCodigo: codMotivo,
         descMotivo: String(row.DESC || row.descricao || "").trim(),
         descNorm: String(row.DESC || row.descricao || "").trim(),
         grupo: String(row.GRUPO || row.grupo || "").trim(),
         obs: String(row.OBS || row.obs || "").trim(),
+        setor: String(row.SETOR || row.setor || "").trim(),
+        turno: String(row.TURNO || row.turno || "").trim(),
+        operacao: String(row.OPERACAO || row.operacao || "").trim(),
+        responsavel: String(row.RESPONSAVEL || row.responsavel || "").trim(),
         origem: "ACCESS_IMPORT",
       };
     })
